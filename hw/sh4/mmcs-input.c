@@ -119,6 +119,7 @@
 
 /* wire constants (Verified framing) */
 #define MMCS_IN_ETX            0x03
+#define MMCS_IN_STX            0x02
 #define MMCS_IN_MAX_PAYLOAD    (0xFD - 6)       /* 247 B SHORT ceiling */
 #define MMCS_IN_TAG_TOUCH      0xEB
 #define MMCS_IN_TAG_KEY_U16U8  0xE2
@@ -233,6 +234,58 @@ static void mmcs_in_frame(uint16_t cmd, uint8_t cdb,
         fprintf(stderr, "]\n");
     }
     mmcs_in_pump_now();
+}
+
+/* MMCS fork (L82/S355, THE LOADER RESPONDER — the boot's gate): the
+ * MLD loader parks in the HALFCHECK IDLE_2 loop after "Disc Loading
+ * Error" awaiting the sub-CPU's directed messages (the static17
+ * decode: subcpu_recv_req waits for the pairs {(0x55,0x00),(0x11,0x00)}
+ * with the type gate (t&0x1C)==8 and t>>5 in {1,2,4}). The responder
+ * injects the (0x55,0x00) status frame in the MLD-phase convention
+ * (STX|L|msg|ETX|CS with L = m0+1, CS = (L+sum(msg)+3)&0xFF) through
+ * the same RX ring — the loader's own SCIF byte protocol + per-byte
+ * RDF-clear protocol processes it (the S174 oracle class). Env:
+ * MMCS_LOADER_RESP=1 + MMCS_LOADER_RESP_DELAY (default 12000ms, the
+ * post-disc-error window). */
+static void mmcs_in_loader_resp(void)
+{
+    /* the message: [m0, 0x55, 0x00, type, evt] — m0 = the body count
+     * after itself; the type = 0x28 (tgt<<2|8 with t>>5 = 1, the
+     * cpu-2-addressed status); evt = 0 (the KEY_Related class, the
+     * poll's satisfied answer) */
+    const uint8_t msg[5] = {4, 0x55, 0x00, 0x28, 0x00};
+    const int mlen = 5;
+    uint8_t f[16];
+    unsigned cs = 0;
+    int n = 0, i;
+
+    f[n++] = MMCS_IN_STX;
+    f[n++] = mlen;             /* L = m0 + 1 */
+    for (i = 0; i < mlen; i++) {
+        f[n++] = msg[i];
+    }
+    f[n++] = MMCS_IN_ETX;
+    for (i = 1; i < n; i++) {  /* CS over L..ETX (the additive law) */
+        cs += f[i];
+    }
+    f[n++] = cs & 0xff;
+
+    if (mmcs_in_rcnt + n > MMCS_IN_RING) {
+        fprintf(stderr, "MMCS-LOADER-RESP: ring full - drop\n");
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        mmcs_in_ring[mmcs_in_rhead] = f[i];
+        mmcs_in_rhead = (mmcs_in_rhead + 1) % MMCS_IN_RING;
+    }
+    mmcs_in_rcnt += n;
+    fprintf(stderr, "MMCS-LOADER-RESP: injected %d bytes\n", n);
+    mmcs_in_pump_now();
+}
+
+static void mmcs_in_loader_resp_cb(void *opaque)
+{
+    mmcs_in_loader_resp();
 }
 
 /* 0xEB touch sample: identity-mapped 800x480 panel coordinates.
@@ -503,6 +556,18 @@ void mmcs_input_init(void)
     }
     if ((e = getenv("MMCS_INPUT_JITTER")) && *e) {
         mmcs_in_jitter = atoi(e);
+    }
+    /* L82/S355: the loader responder — the HALFCHECK park's answer,
+     * armed at the post-disc-error delay (default 12s). */
+    if (mmcs_in_env_on("MMCS_LOADER_RESP")) {
+        int resp_delay = 12000;
+        QEMUTimer *t;
+        if ((e = getenv("MMCS_LOADER_RESP_DELAY")) && *e) {
+            resp_delay = MAX(1000, atoi(e));
+        }
+        t = timer_new_ms(QEMU_CLOCK_VIRTUAL, mmcs_in_loader_resp_cb, NULL);
+        timer_mod(t, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + resp_delay);
+        fprintf(stderr, "MMCS-LOADER-RESP: armed %dms\n", resp_delay);
     }
 
     /* the sub-CPU link SCIF itself: a stock sh_serial SCIF instance at
