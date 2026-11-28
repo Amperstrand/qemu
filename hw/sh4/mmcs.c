@@ -8831,8 +8831,8 @@ static void mmcs_init(MachineState *machine)
         memory_region_init_ram(pttab, NULL, "mmcs.pttab", 8 * MiB,
                                &error_fatal);
         memory_region_add_subregion(get_system_memory(), 0x00000000, pttab);
-        fprintf(stderr, "MMCS-PTTAB: page-table RAM armed at 0x00400000"
-                " (4MB identity, the vendor fixed table VAs)\n");
+        fprintf(stderr, "MMCS-PTTAB: page-table RAM armed at 0x00000000"
+                " (8MB identity, the vendor fixed table VAs)\n");
     }
 
     /* second RAM window: the kernel probes phys 0x04000000-0x047FFFFF during
