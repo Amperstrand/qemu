@@ -3544,9 +3544,13 @@ bool superh_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
      * vendor's TLB-miss handler walks its software tables through
      * these VAs; without the service the walk's own access misses
      * -> the nested TLB miss with BL=1 -> the eternal double-fault
-     * loop (the S342/S343 freeze). */
+     * loop (the S342/S343 freeze). L82/S346: the floor lowered to
+     * 0x1000 (the null page only excluded) — the handler's nested
+     * faults on the low-V wait structures (0x1554/0x27b3) exhausted
+     * the exception stack (the r5 wrap at 0x90822af6's stc.l) — the
+     * whole low region now resolves, the nesting dies. */
     if (ret != MMU_OK && getenv("MMCS_PTTAB")
-        && (uint32_t)address >= 0x00100000u
+        && (uint32_t)address >= 0x00001000u
         && (uint32_t)address < 0x00800000u) {
         tlb_set_page(cs, (uint32_t)address & 0xFFFFF000u,
                      (uint32_t)address & 0xFFFFF000u,
