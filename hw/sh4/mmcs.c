@@ -8815,6 +8815,26 @@ static void mmcs_init(MachineState *machine)
         mmcs_fbcon_init(sdram);
     }
 
+    /* MMCS fork (L82/S343, THE TLB DOUBLE-FAULT FIX): the vendor's
+     * software page tables live at the fixed VA region 0x00400000-
+     * 0x00800000 (the first-level table at 0x4C0000-class + the L2s) -
+     * the TLB-miss handler's own PTE walk reads through these VAs. With
+     * no backing, the walk's access misses -> the NESTED TLB miss with
+     * BL=1 -> THE ETERNAL DOUBLE-FAULT LOOP (the freeze's mechanism:
+     * S342/S343 - the world stuck at the walk's load 0x90822dbe, the
+     * PTE ptr 0x004c004c unreadable, the interrupts dead, the clock
+     * frozen). FIX: 4MB RAM at the identity (the VA == the PA) so the
+     * handler's walk always resolves. Env-gated: MMCS_PTTAB (default
+     * off). */
+    if (getenv("MMCS_PTTAB")) {
+        MemoryRegion *pttab = g_new(MemoryRegion, 1);
+        memory_region_init_ram(pttab, NULL, "mmcs.pttab", 8 * MiB,
+                               &error_fatal);
+        memory_region_add_subregion(get_system_memory(), 0x00000000, pttab);
+        fprintf(stderr, "MMCS-PTTAB: page-table RAM armed at 0x00400000"
+                " (4MB identity, the vendor fixed table VAs)\n");
+    }
+
     /* second RAM window: the kernel probes phys 0x04000000-0x047FFFFF during
      * RAM discovery (write/read test at 0x47FFFF8 seen in boot traces) */
     {

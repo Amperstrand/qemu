@@ -3538,6 +3538,22 @@ bool superh_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
      * [0x5B80,0x5C00) map the same seeded page. Data faults and the
      * whole page stay user-only (loader-data holes stay hidden).
      */
+    /* MMCS fork (L82/S343, THE TLB DOUBLE-FAULT FIX, part 2): the
+     * page-table VAs (0x00400000-0x00800000) served IDENTITY (the
+     * VA == the PA, RW) when MMCS_PTTAB armed the 4MB RAM — the
+     * vendor's TLB-miss handler walks its software tables through
+     * these VAs; without the service the walk's own access misses
+     * -> the nested TLB miss with BL=1 -> the eternal double-fault
+     * loop (the S342/S343 freeze). */
+    if (ret != MMU_OK && getenv("MMCS_PTTAB")
+        && (uint32_t)address >= 0x00100000u
+        && (uint32_t)address < 0x00800000u) {
+        tlb_set_page(cs, (uint32_t)address & 0xFFFFF000u,
+                     (uint32_t)address & 0xFFFFF000u,
+                     PAGE_READ | PAGE_WRITE | PAGE_EXEC, mmu_idx,
+                     TARGET_PAGE_SIZE);
+        return true;
+    }
     if (ret != MMU_OK && ((uint32_t)address & 0xFFFFF000u) == 0x5000
         && ((mmu_idx == MMU_USER_IDX)
             || ((getenv("MMCS_KILK") || getenv("MMCS_L66STK"))
