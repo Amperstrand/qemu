@@ -83,6 +83,7 @@ int mmcs_fsvt_bind_cells(CPUState *cs);
 uint32_t mmcs_fsvt_cell_debug(uint32_t cell);
 uint32_t mmcs_fsvt_p1(void);
 #include "hw/sh4/mmcs-regvt.h"
+#include "hw/sh4/mmcs-ppsh.h"
 /* MMCS fork (L29): MMCS_REGVT — the FileSys api-set REGISTRY methods
  * service (hw/sh4/mmcs.c parses the real default.reg hive; the hook
  * below synthesizes the registered set's method answers at register
@@ -1092,6 +1093,62 @@ void superh_cpu_do_interrupt(CPUState *cs)
         }
         cs->exception_index = -1;
         return;
+    }
+    /* L82/S378 (the static28's PPSH hook): the EDBG ioctls
+     * intercepted at the trapa PSL (the flat-EDBG reading (b):
+     * r4 = the ioctl code, r5 = the buffer, r6 = KITL_SVC_PPSH,
+     * r7 = the len ptr (RECV) / 0 (SEND), [r15+16] = the timeout
+     * (RECV) / the byte count (SEND)). The three ioctls from the
+     * relfsd's PPFS byte machine: SEND 0x1010024, RECV 0x1010028,
+     * the PROBE 0x10100CC (IOCTL_EDBG_IS_STARTED). The call sites
+     * live in the relfsd window 0x90a5a000-0x90a5c000 (the pr at
+     * the trapa). */
+    if (mmcs_ppsh_armed()
+        && cs->exception_index == 0x160
+        && (env->sr & (1u << SR_MD))
+        && env->pr >= 0x90a5a000 && env->pr < 0x90a5c000) {
+        uint32_t code = env->gregs[4] & 0xffffffff;
+        if (code == 0x1010028) {           /* RECV: the reply lands */
+            uint8_t buf[2048];
+            uint32_t n = mmcs_ppsh_on_recv(buf, sizeof buf);
+            uint8_t lb[4];
+            if (n > 0) {
+                cpu_memory_rw_debug(cs, env->gregs[5] & 0xffffffff,
+                                    buf, n, 1);
+            }
+            memcpy(lb, &n, 4);
+            if (env->gregs[7]) {
+                cpu_memory_rw_debug(cs, env->gregs[7] & 0xffffffff,
+                                    lb, 4, 1);
+            }
+            env->gregs[0] = 1;
+            env->pc += 2;
+            cs->exception_index = -1;
+            return;
+        } else if (code == 0x1010024) {    /* SEND: the request feeds */
+            uint32_t blen = 0;
+            uint8_t sb[4];
+            if (cpu_memory_rw_debug(cs, (env->gregs[15] + 16) & 0xffffffff,
+                                    sb, 4, 0) == 0) {
+                memcpy(&blen, sb, 4);
+            }
+            if (blen > 0 && blen <= 2048) {
+                uint8_t rb[2048];
+                if (cpu_memory_rw_debug(cs, env->gregs[5] & 0xffffffff,
+                                        rb, blen, 0) == 0) {
+                    mmcs_ppsh_on_send(rb, blen);
+                }
+            }
+            env->gregs[0] = 1;
+            env->pc += 2;
+            cs->exception_index = -1;
+            return;
+        } else if (code == 0x10100CC) {    /* the EDBG-started probe */
+            env->gregs[0] = mmcs_ppsh_is_started();
+            env->pc += 2;
+            cs->exception_index = -1;
+            return;
+        }
     }
     /* MMCS fork (L29): MMCS_REGVT v2 — synthesize the REGISTERED
      * FileSys api set at first FS-cell fault. DECODE: the k.coredll

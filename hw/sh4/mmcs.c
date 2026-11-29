@@ -20,6 +20,7 @@
 #include "cpu.h"
 #include "hw/sysbus.h"
 #include "hw/sh4/sh.h"
+#include "hw/sh4/mmcs-ppsh.h"
 #include "hw/sh4/mmcs-2dg.h"
 #include "hw/sh4/mmcs-regvt.h"
 #include "hw/sh4/mmcs-vintc.h"
@@ -9172,6 +9173,7 @@ static void mmcs_init(MachineState *machine)
      * oracle — the handoff dual-world, and the default WinCE boot).
      * Default off; the default boot never creates the SCIF. */
     mmcs_input_init();
+    mmcs_ppsh_init();   /* L82/S378: the console responder */
 
     /* MMCS_SDHI: the drafted SDHI0/1 empty-slot model. The creation gate
      * lives at TOP LEVEL (hoisted from the MMCS_LINUX block 2026-11-23,
