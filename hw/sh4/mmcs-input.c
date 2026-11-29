@@ -249,23 +249,26 @@ static void mmcs_in_frame(uint16_t cmd, uint8_t cdb,
  * post-disc-error window). */
 static void mmcs_in_loader_resp(void)
 {
-    /* the message: [m0, 0x55, 0x00, type, evt] — m0 = the body count
-     * after itself; the type = 0x28 (tgt<<2|8 with t>>5 = 1, the
-     * cpu-2-addressed status); evt = 0 (the KEY_Related class, the
-     * poll's satisfied answer) */
-    const uint8_t msg[5] = {4, 0x55, 0x00, 0x28, 0x00};
-    const int mlen = 5;
+    /* L82/S358 (the static18 parser trace): the byte-exact KEY_Related
+     * frame — msg = [m0, cmd0, cmd1, type, evt] with m0 = the TOTAL
+     * message length (5), NEVER on the wire; the wire = ENQ, STX, L=m0+1,
+     * msg[1..], ETX, CS with CS = (L + sum(msg[1..]) + ETX) & 0xFF.
+     * The KEY_Related (0x11,0x00) class with the type 0x28 (cpu-2
+     * addressed, t>>5 = 1) and evt 0 — the IDLE_2 un-park frame. */
+    const uint8_t msg[5] = {5, 0x11, 0x00, 0x28, 0x00};
+    const int m0 = 5;
     uint8_t f[16];
     unsigned cs = 0;
     int n = 0, i;
 
+    f[n++] = 0x05;             /* ENQ */
     f[n++] = MMCS_IN_STX;
-    f[n++] = msg[0] + 1;       /* L = m0 + 1 (the spec's law, S356) */
-    for (i = 0; i < mlen; i++) {
+    f[n++] = m0 + 1;           /* L = m0 + 1 */
+    for (i = 1; i < m0; i++) { /* msg[1..] — m0 NEVER on the wire */
         f[n++] = msg[i];
     }
     f[n++] = MMCS_IN_ETX;
-    for (i = 1; i < n; i++) {  /* CS over L..ETX (the additive law) */
+    for (i = 1; i < n; i++) {  /* CS over L..ETX */
         cs += f[i];
     }
     f[n++] = cs & 0xff;
@@ -279,7 +282,8 @@ static void mmcs_in_loader_resp(void)
         mmcs_in_rhead = (mmcs_in_rhead + 1) % MMCS_IN_RING;
     }
     mmcs_in_rcnt += n;
-    fprintf(stderr, "MMCS-LOADER-RESP: injected %d bytes\n", n);
+    fprintf(stderr, "MMCS-LOADER-RESP: KEY_Related frame injected (%d bytes:"
+            " 05 02 06 11 00 28 00 03 42-class)\n", n);
     mmcs_in_pump_now();
 }
 
