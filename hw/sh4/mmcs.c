@@ -296,6 +296,12 @@ const void *mmcs_srvt_find(uint32_t va)
  * land here — on a 4KB all-stub table (slot -> `mov #-1,r0; rts`, the
  * guarded failure path). */
 static int mmcs_fsvt_armed;
+static int mmcs_layerc_armed;
+int mmcs_layerc_is_armed(void);
+int mmcs_layerc_is_armed(void)
+{
+    return mmcs_layerc_armed;
+}
 
 /* Consumed by the do_interrupt FSVT hook in target/sh4/helper.c: the
  * all-stub fallback table's P1 address (0 when FSVT is not armed). */
@@ -9045,6 +9051,57 @@ static void mmcs_init(MachineState *machine)
         fprintf(stderr, "MMCS: FSVT api-set cell rescue armed "
                 "(FSINT direct + Wn32 ROM table; stub table @P1 %08x)\n",
                 MMCS_FSVT_P1);
+        /* L82/S370 (the static23's LAYER-C): the api-set cells'
+         * synthesis — the SystemAPISets publish ([0x5b60] =
+         * aInfo[24]) + the walk's slot tables. The carve (the
+         * static23's PART 1.2): SynthArray[87] @+0xE0 (the slots
+         * {0,80,81,84,86}; slot 0 = the REAL &cinfWin32!), the 4
+         * synth CINFOs @+0x240 (the {+12 -> the table} law, the
+         * honest LCxx tags), TABLE80/81/86 @+0x860/0x960/0xA60
+         * (the 64-method all-stub fills). The slot 84's +12 =
+         * the REGVT's FileSys table (@+0x400, the existing). */
+        if (getenv("MMCS_LAYERC")) {
+            uint32_t synth[87] = { 0 };
+            synth[0] = 0x90821848;   /* the REAL &cinfWin32 */
+            synth[80] = MMCS_FSVT_P1 + 0x240;
+            synth[81] = MMCS_FSVT_P1 + 0x260;
+            synth[84] = MMCS_FSVT_P1 + 0x280;
+            synth[86] = MMCS_FSVT_P1 + 0x2A0;
+            cpu_physical_memory_write(MMCS_FSVT_PAGE + 0xE0,
+                                      synth, sizeof synth);
+            static const struct {
+                char name[4];
+                uint32_t table;
+            } cinfos[4] = {
+                { {'L','C','8','0'}, 0 }, /* + 0x860 below */
+                { {'L','C','8','1'}, 0 },
+                { {'L','C','8','4'}, 0 },
+                { {'L','C','8','6'}, 0 },
+            };
+            static const uint32_t tbls[4] = { 0x860, 0x960, 0x400, 0xA60 };
+            for (int i = 0; i < 4; i++) {
+                uint8_t ci[0x20] = { 0 };
+                memcpy(ci, cinfos[i].name, 4);
+                ci[0x04] = 0x03;        /* disp = DISPATCH_I_KPSL */
+                ci[0x05] = 0x00;        /* type */
+                ci[0x06] = 64;          /* cMethods (inert filler) */
+                uint32_t t = MMCS_FSVT_P1 + tbls[i];
+                memcpy(ci + 0x0C, &t, 4); /* THE +12: ppfnIntMethods */
+                cpu_physical_memory_write(MMCS_FSVT_PAGE + 0x240 + 0x20 * i,
+                                          ci, 0x20);
+            }
+            for (int t = 0; t < 3; t++) {
+                for (int m = 0; m < 64; m++) {
+                    uint32_t s = MMCS_FSVT_STUB;
+                    cpu_physical_memory_write(
+                        MMCS_FSVT_PAGE + 0x860 + 0x100 * t + 4 * m, &s, 4);
+                }
+            }
+            mmcs_layerc_armed = 1;
+            fprintf(stderr, "MMCS: LAYER-C api-set synthesis armed "
+                    "(the SystemAPISets publish + the six cells; "
+                    "SynthArray @%08x)\n", MMCS_FSVT_P1 + 0xE0);
+        }
     }
     /* MMCS_REGVT (L29): arm the FileSys api-set registry-methods service
      * (hive from the real default.reg; see the mmcs_regvt block above —

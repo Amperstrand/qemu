@@ -82,11 +82,13 @@ hwaddr mmcs_iatfix_page_pa(uint32_t va, bool *rw, bool kernel_side);
 int mmcs_fsvt_bind_cells(CPUState *cs);
 uint32_t mmcs_fsvt_cell_debug(uint32_t cell);
 uint32_t mmcs_fsvt_p1(void);
+#include "hw/sh4/mmcs-regvt.h"
 /* MMCS fork (L29): MMCS_REGVT — the FileSys api-set REGISTRY methods
  * service (hw/sh4/mmcs.c parses the real default.reg hive; the hook
  * below synthesizes the registered set's method answers at register
  * level when the [c00835c0] methods-cell derefs fault). */
 int mmcs_regvt_is_armed(void);
+int mmcs_layerc_is_armed(void);
 uint32_t mmcs_regvt_open(uint32_t hkey, const char *subkey);
 uint32_t mmcs_regvt_query(uint32_t hkey, const char *name,
                           uint32_t *type, uint32_t *len,
@@ -1062,6 +1064,34 @@ void superh_cpu_do_interrupt(CPUState *cs)
             cs->exception_index = -1;
             return;             /* re-execute with the table */
         }
+    }
+    /* L82/S370 (the static23's LAYER-C): the SystemAPISets publish
+     * bind at the walk's first deref fault (FUN_c0028010: the [0x5b60]
+     * cell's NULL deref at pc=0xc0028038, tea=0). Bind the publish cell
+     * + the base-cache repair (the 908d3034 store cached 0 first), fix
+     * r4 (the register holds the stale NULL), and retry — the walk then
+     * completes NATIVELY (the seven reads against the SynthArray). */
+    if (mmcs_layerc_is_armed()
+        && (cs->exception_index == 0x040 || cs->exception_index == 0x0a0)
+        && (env->sr & (1u << SR_MD))
+        && env->pc >= 0xc0028000 && env->pc < 0xc0028100
+        && env->tea == 0
+        && (env->gregs[4] & 0xffffffff) == 0) {
+        uint32_t v = MMCS_FSVT_P1 + 0xE0;
+        uint8_t b[4];
+        memcpy(b, &v, 4);
+        cpu_memory_rw_debug(cs, 0x5b60, b, 4, 1);      /* the publish */
+        cpu_memory_rw_debug(cs, 0xc008360c, b, 4, 1);  /* the base cache */
+        env->gregs[4] = v;                             /* the stale NULL */
+        {
+            static int nlc;
+            if (nlc++ < 6) {
+                fprintf(stderr, "MMCS: LAYER-C bind (the SystemAPISets "
+                        "publish + the base cache) pc=%08x\n", env->pc);
+            }
+        }
+        cs->exception_index = -1;
+        return;
     }
     /* MMCS fork (L29): MMCS_REGVT v2 — synthesize the REGISTERED
      * FileSys api set at first FS-cell fault. DECODE: the k.coredll
