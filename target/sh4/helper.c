@@ -1076,13 +1076,13 @@ void superh_cpu_do_interrupt(CPUState *cs)
         && (env->sr & (1u << SR_MD))
         && env->pc >= 0xc0028000 && env->pc < 0xc0028100
         && env->tea == 0
-        && (env->gregs[4] & 0xffffffff) == 0) {
+        && (env->gregs[2] & 0xffffffff) == 0) {
         uint32_t v = MMCS_FSVT_P1 + 0xE0;
         uint8_t b[4];
         memcpy(b, &v, 4);
         cpu_memory_rw_debug(cs, 0x5b60, b, 4, 1);      /* the publish */
         cpu_memory_rw_debug(cs, 0xc008360c, b, 4, 1);  /* the base cache */
-        env->gregs[4] = v;                             /* the stale NULL */
+        env->gregs[2] = v;                /* the stale NULL (r2 = the base!) */
         {
             static int nlc;
             if (nlc++ < 6) {
