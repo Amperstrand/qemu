@@ -119,6 +119,8 @@
 
 /* wire constants (Verified framing) */
 #define MMCS_IN_ETX            0x03
+void mmcs_in_vehicle_tick(void);
+void mmcs_in_vehicle_init(void);
 #define MMCS_IN_STX            0x02
 #define MMCS_IN_MAX_PAYLOAD    (0xFD - 6)       /* 247 B SHORT ceiling */
 #define MMCS_IN_TAG_TOUCH      0xEB
@@ -727,8 +729,6 @@ void hmp_mmcs_reverse(Monitor *mon, const QDict *qdict)
     }
 }
 
-void mmcs_in_vehicle_tick(void);
-void mmcs_in_vehicle_init(void);
 /* L82/S373 (the static25's VEHICLE LANE — the Era-2 OS-phase
  * responder): the car-things frames per the dictionary pairs'
  * round-trip table (speed 0x3602 u16LE, car time 0x1200 u8,
