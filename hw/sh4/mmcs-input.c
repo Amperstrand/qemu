@@ -260,7 +260,7 @@ static void mmcs_in_loader_resp(void)
     int n = 0, i;
 
     f[n++] = MMCS_IN_STX;
-    f[n++] = mlen;             /* L = m0 + 1 */
+    f[n++] = msg[0] + 1;       /* L = m0 + 1 (the spec's law, S356) */
     for (i = 0; i < mlen; i++) {
         f[n++] = msg[i];
     }
