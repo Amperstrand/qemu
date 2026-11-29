@@ -255,7 +255,15 @@ static void mmcs_in_loader_resp(void)
      * msg[1..], ETX, CS with CS = (L + sum(msg[1..]) + ETX) & 0xFF.
      * The KEY_Related (0x11,0x00) class with the type 0x28 (cpu-2
      * addressed, t>>5 = 1) and evt 0 — the IDLE_2 un-park frame. */
-    const uint8_t msg[5] = {5, 0x11, 0x00, 0x28, 0x00};
+    /* L82/S364 (the static19's V4): the evt byte is the panel request —
+     * 0x3B (open) exits the IDLE_2 loop into the panel state 0x10; 0x3C
+     * (close) mirrors. MMCS_PANEL_EVT (hex) overrides; default 0x3B. */
+    static int evt = -1;
+    if (evt < 0) {
+        const char *e = getenv("MMCS_PANEL_EVT");
+        evt = e ? (int)strtoul(e, NULL, 16) : 0x3B;
+    }
+    const uint8_t msg[5] = {5, 0x11, 0x00, 0x28, (uint8_t)evt};
     const int m0 = 5;
     uint8_t f[16];
     unsigned cs = 0;
