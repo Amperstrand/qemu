@@ -1108,6 +1108,31 @@ void superh_cpu_do_interrupt(CPUState *cs)
                  * flip-flop, the register-level re-drive does). */
                 tgt = mmcs_fsvt_p1() + 0xF00;
             }
+            /* L82/S363 (the static20's Layer A, THE THUNK-SHAPE
+             * GUARD): the synthesis contract's dispatch half verified
+             * BEFORE the clobber — the next instruction must be the
+             * jsr/jmp @r3 idiom (the family's own law: "all dispatch
+             * jsr/jmp"). The data-chain class (the c00280b4 wedge: the
+             * load into r2 + the store through r3) DECLINES — the
+             * vendor's honest death, no wedge (the two handler exits
+             * re-triggering each other forever, the S353 freeze). */
+            {
+                uint8_t nb[2];
+                int have_next = cpu_memory_rw_debug(
+                    cs, (env->pc + 2) & 0xffffffff, nb, 2, 0) == 0;
+                int is_jsr = have_next && nb[0] == 0x43 && nb[1] == 0x18;
+                int is_jmp = have_next && nb[0] == 0x40 && nb[1] == 0x23;
+                if (!is_jsr && !is_jmp) {
+                    static int ngd;
+                    if (ngd++ < 8) {
+                        fprintf(stderr, "MMCS: REGVT guard DECLINE pc=%08x "
+                                "next=%02x%02x (the data-chain class - "
+                                "the honest death, no wedge)\n",
+                                env->pc, nb[0], nb[1]);
+                    }
+                    goto regvt_no_synth;
+                }
+            }
             env->gregs[3] = tgt;
             static int nrb;
             if (nrb++ < 12) {
@@ -1119,6 +1144,7 @@ void superh_cpu_do_interrupt(CPUState *cs)
             return;
         }
     }
+ regvt_no_synth: ;
     /* MMCS fork (L29): the REGVT registry-method stubs (trapa #0x73,
      * TRA=0x1CC). The stub is the api-set METHOD: it receives the full
      * WinCE SH4 ABI (r4-r7 + stack args at [r15+16], [r15+20], ... in
