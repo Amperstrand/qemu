@@ -298,6 +298,9 @@ static void mmcs_in_loader_resp(void)
 static void mmcs_in_loader_resp_cb(void *opaque)
 {
     mmcs_in_loader_resp();
+    /* L82/S373: the vehicle lane rides the same slot (the OS-phase
+     * cadence; the frames' injection after the responder's) */
+    mmcs_in_vehicle_tick();
 }
 
 /* 0xEB touch sample: identity-mapped 800x480 panel coordinates.
@@ -550,6 +553,7 @@ void mmcs_input_init(void)
     if (!mmcs_in_env_on("MMCS_INPUT")) {
         return;
     }
+    mmcs_in_vehicle_init();   /* L82/S373: the car-things lane */
     mmcs_in_trace = mmcs_in_env_on("MMCS_INPUT_TRACE");
     if ((e = getenv("MMCS_INPUT_CMD")) && *e) {
         mmcs_in_cmd = strtoul(e, NULL, 0);
@@ -721,6 +725,101 @@ void hmp_mmcs_reverse(Monitor *mon, const QDict *qdict)
     } else {
         monitor_printf(mon, "mmcs_reverse: state must be on|off\n");
     }
+}
+
+void mmcs_in_vehicle_tick(void);
+void mmcs_in_vehicle_init(void);
+/* L82/S373 (the static25's VEHICLE LANE — the Era-2 OS-phase
+ * responder): the car-things frames per the dictionary pairs'
+ * round-trip table (speed 0x3602 u16LE, car time 0x1200 u8,
+ * temperature 0x3681 the 8B fixed+list, fan 0x51C4, A/C
+ * 0x6782/0x5201, the CAN relay 0x4602 envelope, the high-temp
+ * guard 0x5110). The Era-2 wire: LEN | cmd0 | cmd1 | cdb(00) |
+ * payload | ETX | CS with LEN = 6 + payload_len (the OS-era
+ * convention — NOT the MLD's L = m0+1!) and CS = the additive
+ * sum of LEN..ETX. MMCS_VEHICLE=1 arms the lane; MMCS_VEH_SPEED/
+ * _TEMP (raw values) control the data. The injection rides the
+ * loader-responder's timer slot (the OS-phase cadence). */
+static int mmcs_vehicle_armed;
+static unsigned mmcs_veh_speed = 42;   /* raw u16LE-ish display value */
+static int mmcs_veh_temp_raw = 0x1a;   /* the payload byte 1 */
+
+static void mmcs_in_vehicle_inject(void)
+{
+    const struct { uint16_t cmd; const uint8_t *payload; int plen; } frames[] = {
+        /* speed: u16LE */
+        { 0x3602, (const uint8_t[]){ 0, 0, 0, 0 }, 4 },
+        /* car time: u8 */
+        { 0x1200, (const uint8_t[]){ 7 }, 1 },
+        /* temperature: the 8B fixed+list (synthetic) */
+        { 0x3681, (const uint8_t[]){ 0, 0, 0, 0, 0, 0, 0, 0 }, 8 },
+    };
+    unsigned speed_raw = mmcs_veh_speed;
+    int temp_raw = mmcs_veh_temp_raw;
+    for (unsigned i = 0; i < ARRAY_SIZE(frames); i++) {
+        uint8_t f[32];
+        unsigned cs = 0;
+        int n = 0, j;
+        int len = 6 + frames[i].plen;
+        f[n++] = (uint8_t)len;
+        f[n++] = frames[i].cmd >> 8;
+        f[n++] = frames[i].cmd & 0xff;
+        f[n++] = 0x00;                 /* cdb */
+        for (j = 0; j < frames[i].plen; j++) {
+            uint8_t b = frames[i].payload[j];
+            if (frames[i].cmd == 0x3602 && j == 0) b = speed_raw & 0xff;
+            if (frames[i].cmd == 0x3602 && j == 1) b = (speed_raw >> 8) & 0xff;
+            if (frames[i].cmd == 0x3681 && j == 1) b = (uint8_t)temp_raw;
+            f[n++] = b;
+        }
+        f[n++] = MMCS_IN_ETX;
+        for (j = 0; j < n; j++) {
+            cs += f[j];
+        }
+        f[n++] = cs & 0xff;
+        if (mmcs_in_rcnt + n > MMCS_IN_RING) {
+            continue;
+        }
+        for (j = 0; j < n; j++) {
+            mmcs_in_ring[mmcs_in_rhead] = f[j];
+            mmcs_in_rhead = (mmcs_in_rhead + 1) % MMCS_IN_RING;
+        }
+        mmcs_in_rcnt += n;
+        mmcs_in_frames++;
+        mmcs_in_bytes += n;
+        if (getenv("MMCS_INPUT_TRACE")) {
+            fprintf(stderr, "MMCS-VEHICLE: cmd %04x frame (%d B)\n",
+                    frames[i].cmd, n);
+        }
+    }
+    mmcs_in_pump_now();
+}
+
+void mmcs_in_vehicle_tick(void)
+{
+    if (!mmcs_vehicle_armed) {
+        return;
+    }
+    mmcs_in_vehicle_inject();
+}
+
+void mmcs_in_vehicle_init(void)
+{
+    const char *e;
+    if (!getenv("MMCS_VEHICLE")) {
+        return;
+    }
+    mmcs_vehicle_armed = 1;
+    e = getenv("MMCS_VEH_SPEED");
+    if (e) {
+        mmcs_veh_speed = (unsigned)strtoul(e, NULL, 0);
+    }
+    e = getenv("MMCS_VEH_TEMP");
+    if (e) {
+        mmcs_veh_temp_raw = (int)strtol(e, NULL, 0);
+    }
+    fprintf(stderr, "MMCS: VEHICLE lane armed (Era-2 OS-phase; speed=%u "
+            "temp=%d)\n", mmcs_veh_speed, mmcs_veh_temp_raw);
 }
 
 void hmp_mmcs_input_info(Monitor *mon, const QDict *qdict)
