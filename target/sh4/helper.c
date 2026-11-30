@@ -1126,9 +1126,15 @@ void superh_cpu_do_interrupt(CPUState *cs)
      * NOT trapas!): the EDBG ioctls caught at the KCALL PSL. */
     if (mmcs_ppsh_armed()
         && cs->exception_index == 0x180
-        && (env->sr & (1u << SR_MD))
-        && env->pr >= 0x90a5a000 && env->pr < 0x90a5c000) {
+        && (env->sr & (1u << SR_MD))) {
+        /* L82/S388: the pr filter REMOVED — the pr at the KCALL
+         * points into the COREDLL thunk (the caller's caller!),
+         * not the relfsd window; the ioctl codes (the EDBG HAL
+         * family) are distinctive enough alone. */
         uint32_t code = env->gregs[4] & 0xffffffff;
+        if (code != 0x1010028 && code != 0x1010024 && code != 0x10100CC) {
+            goto ppsh_no_match;
+        }
         if (code == 0x1010028) {           /* RECV: the reply lands */
             uint8_t buf[2048];
             uint32_t n = mmcs_ppsh_on_recv(buf, sizeof buf);
@@ -1171,6 +1177,7 @@ void superh_cpu_do_interrupt(CPUState *cs)
             return;
         }
     }
+ ppsh_no_match: ;
     /* MMCS fork (L29): MMCS_REGVT v2 — synthesize the REGISTERED
      * FileSys api set at first FS-cell fault. DECODE: the k.coredll
      * registry thunks (EAT RegCloseKey c0032a0c, RegCreateKeyExW
