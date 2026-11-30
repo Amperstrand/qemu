@@ -334,6 +334,36 @@ uint32_t mmcs_regvt_query(uint32_t hkey, const char *name,
     if (!k) {
         return 2;
     }
+    /* MMCS fork (L82/S398, the static32): MMCS_FSDPHASE — the
+     * AutoLoad\Relfsd BootPhase stock-default answer. DECODE: the
+     * vendor per-entry processor (fsdmgr c02c390c / ROM 0x90a8490c)
+     * reads L"BootPhase"; a MISSING value takes the default (the
+     * stock phase-0 -> 1 @ 0x90a8497e) and the STICKY WRITE pins it;
+     * the BOOTFS knob (S140) flips the default to 0 AND pins 0, so
+     * the stock phase-1 retry never comes (the static31 candidate-A
+     * mechanism). This override answers 1 at EVERY phase — restoring
+     * the stock timing, immune to a sticky-0. Env-gated, off. */
+    {
+        static int armed = -1;
+        if (armed < 0) {
+            armed = getenv("MMCS_FSDPHASE") != NULL;
+        }
+        if (armed && k && name && *name
+            && g_ascii_strcasecmp(k->name, "Relfsd") == 0
+            && g_ascii_strcasecmp(name, "BootPhase") == 0) {
+            static const uint8_t d[4] = { 1, 0, 0, 0 };
+            if (type) {
+                *type = 4;              /* REG_DWORD */
+            }
+            if (len) {
+                *len = 4;
+            }
+            if (data) {
+                *data = d;
+            }
+            return 0;
+        }
+    }
     if (!name || !*name) {
         /* default value: not present in the tree ground truth */
         return 2;
