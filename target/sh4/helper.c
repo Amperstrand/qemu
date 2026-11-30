@@ -1116,6 +1116,37 @@ void superh_cpu_do_interrupt(CPUState *cs)
     /* L82/S401 (the static33's B, the diagnostic): the OUTER's
      * trapa #0x74 (the displaced mov.l r8,@-r15 at 0x908367a4) —
      * emulate the instruction, print the hit + the load's name. */
+    /* L82/S404 (the W0EV's call-site path): the W0's wait trap at
+     * 0x9094c016 — the displaced `mov.l @r10,r4` emulated, then the
+     * wait ANSWERED (r0 = WAIT_OBJECT_0, pc = 0x9094c01e the return!)
+     * — the signaler's boot-sync resume, the vendor's downstream path. */
+    if (getenv("MMCS_W0EV")
+        && cs->exception_index == 0x160
+        && env->tra == (0x78u << 2)) {
+        /* the displaced: mov.l @r10,r4 (the handle's load) */
+        {
+            uint8_t w[4];
+            if (cpu_memory_rw_debug(cs, env->gregs[10] & 0xffffffff,
+                                    w, 4, 0) == 0) {
+                uint32_t v;
+                memcpy(&v, w, 4);
+                env->gregs[4] = v;
+            }
+        }
+        env->gregs[0] = 0;                 /* WAIT_OBJECT_0 */
+        env->gregs[15] = env->gregs[15];   /* (the frame intact) */
+        env->pc = 0x9094c01e;              /* the wait's return site */
+        cs->exception_index = -1;
+        {
+            static int nw0;
+            if (nw0++ < 8) {
+                fprintf(stderr, "MMCS-W0EV: the W0 answered at the call "
+                        "site (r4=%08x) - the signaler resumes at "
+                        "0x9094c01e\n", env->gregs[4] & 0xffffffff);
+            }
+        }
+        return;
+    }
     /* L82/S403 (the static35's rank-1, THE DIRECT PATH): the W0's
      * wait answered at the KCALL — the filesys signaler's boot-sync
      * (Ordinal_497 = WaitForSingleObject) with r5 = INFINITE, fed by
