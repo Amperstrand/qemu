@@ -332,6 +332,16 @@ void mmcs_l86sr_repair(CPUSH4State *env)
 
 void superh_cpu_do_interrupt(CPUState *cs)
 {
+    {
+        static int nex;
+        if (nex++ < 40 && getenv("MMCS_EXC_QDBG")) {
+            CPUSH4State *env_x = cpu_env(cs);
+            fprintf(stderr, "MMCS-EXC-Q: idx=%03x pc=%08x pr=%08x MD=%d\n",
+                    (unsigned)cs->exception_index, env_x->pc, env_x->pr,
+                    !!(env_x->sr & (1u << 30)));
+        }
+    }
+
     SuperHCPU *cpu = SUPERH_CPU(cs);
     CPUSH4State *env = &cpu->env;
     int do_irq = cs->interrupt_request & CPU_INTERRUPT_HARD;
@@ -1103,8 +1113,19 @@ void superh_cpu_do_interrupt(CPUState *cs)
      * the PROBE 0x10100CC (IOCTL_EDBG_IS_STARTED). The call sites
      * live in the relfsd window 0x90a5a000-0x90a5c000 (the pr at
      * the trapa). */
+    if (mmcs_ppsh_armed() && cs->exception_index == 0x180) {
+        static int nq;
+        if (nq++ < 24 && getenv("MMCS_PPSH_QDBG")) {
+            fprintf(stderr, "MMCS-PPSH-Q: kcall pc=%08x pr=%08x r4=%08x "
+                    "r5=%08x MD=%d\n", env->pc, env->pr,
+                    env->gregs[4] & 0xffffffff, env->gregs[5] & 0xffffffff,
+                    !!(env->sr & (1u << SR_MD)));
+        }
+    }
+    /* L82/S383 (the s382's verdict: the syscalls are KCALLs idx=0x180,
+     * NOT trapas!): the EDBG ioctls caught at the KCALL PSL. */
     if (mmcs_ppsh_armed()
-        && cs->exception_index == 0x160
+        && cs->exception_index == 0x180
         && (env->sr & (1u << SR_MD))
         && env->pr >= 0x90a5a000 && env->pr < 0x90a5c000) {
         uint32_t code = env->gregs[4] & 0xffffffff;
