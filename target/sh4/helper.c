@@ -1116,6 +1116,32 @@ void superh_cpu_do_interrupt(CPUState *cs)
     /* L82/S401 (the static33's B, the diagnostic): the OUTER's
      * trapa #0x74 (the displaced mov.l r8,@-r15 at 0x908367a4) —
      * emulate the instruction, print the hit + the load's name. */
+    /* L82/S403 (the static35's rank-1, THE DIRECT PATH): the W0's
+     * wait answered at the KCALL — the filesys signaler's boot-sync
+     * (Ordinal_497 = WaitForSingleObject) with r5 = INFINITE, fed by
+     * RunApps's pSignalStarted(0) that never fires in our world. The
+     * catch: the KCALL with r5 == -1 (the distinctive INFINITE) in the
+     * filesys window's caller (pr in 0x9094c000-0x9094c040, the W0's
+     * call site 0x9094c016-1c's return 0x9094c01e) — the answer: the
+     * WAIT_OBJECT_0 return (the signaler resumes at 0x9094c01e!). */
+    if (getenv("MMCS_W0EV")
+        && cs->exception_index == 0x180
+        && (env->sr & (1u << SR_MD))
+        && (env->gregs[5] & 0xffffffff) == 0xffffffff
+        && env->pr >= 0x9094c000 && env->pr < 0x9094c040) {
+        env->gregs[0] = 0;            /* WAIT_OBJECT_0 */
+        env->pc += 2;
+        cs->exception_index = -1;
+        {
+            static int nw0;
+            if (nw0++ < 8) {
+                fprintf(stderr, "MMCS-W0EV: the W0 wait answered "
+                        "(pr=%08x r4=%08x) - the signaler resumes\n",
+                        env->pr, env->gregs[4] & 0xffffffff);
+            }
+        }
+        return;
+    }
     /* L82/S402 (the static34's twins): the chain's three traps —
      * each emulates its displaced instruction + prints the hit. */
     if (getenv("MMCS_CHAINDBG")
