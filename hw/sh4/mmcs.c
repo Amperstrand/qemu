@@ -9724,6 +9724,24 @@ static void mmcs_init(MachineState *machine)
             fprintf(stderr, "MMCS: FSDBYNAME diagnostic trap @ROM "
                     "0x908367a4 (trapa #0x74)\n");
         }
+        /* L82/S402 (the static34's VERIFIED twins!): the AutoLoad
+         * chain's three middle links trap'd — the break's naming!
+         *  - 0x9095c930: STOREMGR_StartBootPhase (the thunk's pool
+         *    load displaced) — trapa #0x74 collides with FSDBYNAME's;
+         *    use #0x77 here.
+         *  - 0x90a87048: the FSDMGR AutoLoad init (mov.l r8,@-r15
+         *    displaced) — trapa #0x75.
+         *  - 0x90a86da0: the AutoLoad worker's start (mov.l r14,
+         *    @-r15 displaced) — trapa #0x76. */
+        if (getenv("MMCS_CHAINDBG")) {
+            uint8_t *fbc = memory_region_get_ram_ptr(flash);
+            *(uint16_t *)(fbc + (0x9095c930 - 0x90800000)) = 0xC377;
+            *(uint16_t *)(fbc + (0x90a87048 - 0x90800000)) = 0xC375;
+            *(uint16_t *)(fbc + (0x90a86da0 - 0x90800000)) = 0xC376;
+            fprintf(stderr, "MMCS: CHAINDBG traps @ROM 0x9095c930 "
+                    "(#0x77 StartBootPhase) + 0x90a87048 (#0x75 FSDMGR "
+                    "init) + 0x90a86da0 (#0x76 worker)\n");
+        }
         if (getenv("MMCS_REGFIX")) {
             cpu->env.mmcs_regfix_active = 1;
             /* Phase-0 bootstrap: patch the ordinal-461 stub (RegQueryValueExW

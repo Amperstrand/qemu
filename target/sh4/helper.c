@@ -1116,6 +1116,64 @@ void superh_cpu_do_interrupt(CPUState *cs)
     /* L82/S401 (the static33's B, the diagnostic): the OUTER's
      * trapa #0x74 (the displaced mov.l r8,@-r15 at 0x908367a4) —
      * emulate the instruction, print the hit + the load's name. */
+    /* L82/S402 (the static34's twins): the chain's three traps —
+     * each emulates its displaced instruction + prints the hit. */
+    if (getenv("MMCS_CHAINDBG")
+        && cs->exception_index == 0x160) {
+        if (env->tra == (0x77u << 2)) {
+            /* 0x9095c930: mov.l 0x9095c938,r0 (the pool load) */
+            uint8_t w[4];
+            if (cpu_memory_rw_debug(cs, 0x9095c938, w, 4, 0) == 0) {
+                uint32_t v;
+                memcpy(&v, w, 4);
+                env->gregs[0] = v;
+            }
+            static int n77;
+            if (n77++ < 12) {
+                fprintf(stderr, "MMCS-CHAIN: StartBootPhase THUNK hit "
+                        "(pc=%08x)\n", env->pc);
+            }
+            env->pc += 2;
+            cs->exception_index = -1;
+            return;
+        } else if (env->tra == (0x75u << 2)) {
+            /* 0x90a87048: mov.l r8,@-r15 */
+            env->gregs[15] -= 4;
+            {
+                uint8_t w[4];
+                uint32_t r8 = env->gregs[8] & 0xffffffff;
+                memcpy(w, &r8, 4);
+                cpu_memory_rw_debug(cs, env->gregs[15] & 0xffffffff,
+                                    w, 4, 1);
+            }
+            static int n75;
+            if (n75++ < 12) {
+                fprintf(stderr, "MMCS-CHAIN: FSDMGR INIT hit "
+                        "(pc=%08x)\n", env->pc);
+            }
+            env->pc += 2;
+            cs->exception_index = -1;
+            return;
+        } else if (env->tra == (0x76u << 2)) {
+            /* 0x90a86da0: mov.l r14,@-r15 */
+            env->gregs[15] -= 4;
+            {
+                uint8_t w[4];
+                uint32_t r14 = env->gregs[14] & 0xffffffff;
+                memcpy(w, &r14, 4);
+                cpu_memory_rw_debug(cs, env->gregs[15] & 0xffffffff,
+                                    w, 4, 1);
+            }
+            static int n76;
+            if (n76++ < 12) {
+                fprintf(stderr, "MMCS-CHAIN: WORKER START hit "
+                        "(pc=%08x)\n", env->pc);
+            }
+            env->pc += 2;
+            cs->exception_index = -1;
+            return;
+        }
+    }
     if (getenv("MMCS_FSDBYNAME")
         && cs->exception_index == 0x160
         && env->tra == (0x74u << 2)) {
