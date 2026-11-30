@@ -9712,6 +9712,18 @@ static void mmcs_init(MachineState *machine)
                     "@ROM 0x908e771a (Part2 free-gate bra) + 0x90836818 "
                     "(byname 0x200 postcheck pass)\n");
         }
+        /* L82/S401 (the static33's candidate B): the OUTER's
+         * first instruction (0x908367a4, mov.l r8,@-r15) trap'd to
+         * trapa #0x74 — the by-name load's diagnostic (does the
+         * fsdmgr ever reach the load? what name?). The helper
+         * emulates the displaced instruction and prints. */
+        if (getenv("MMCS_FSDBYNAME")) {
+            uint16_t trapa74 = 0xC374;
+            uint8_t *fbx = memory_region_get_ram_ptr(flash);
+            *(uint16_t *)(fbx + (0x908367a4 - 0x90800000)) = trapa74;
+            fprintf(stderr, "MMCS: FSDBYNAME diagnostic trap @ROM "
+                    "0x908367a4 (trapa #0x74)\n");
+        }
         if (getenv("MMCS_REGFIX")) {
             cpu->env.mmcs_regfix_active = 1;
             /* Phase-0 bootstrap: patch the ordinal-461 stub (RegQueryValueExW

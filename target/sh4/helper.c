@@ -1113,8 +1113,48 @@ void superh_cpu_do_interrupt(CPUState *cs)
      * the PROBE 0x10100CC (IOCTL_EDBG_IS_STARTED). The call sites
      * live in the relfsd window 0x90a5a000-0x90a5c000 (the pr at
      * the trapa). */
+    /* L82/S401 (the static33's B, the diagnostic): the OUTER's
+     * trapa #0x74 (the displaced mov.l r8,@-r15 at 0x908367a4) —
+     * emulate the instruction, print the hit + the load's name. */
+    if (getenv("MMCS_FSDBYNAME")
+        && cs->exception_index == 0x160
+        && env->tra == (0x74u << 2)) {
+        /* the displaced instruction: mov.l r8,@-r15 */
+        env->gregs[15] -= 4;
+        {
+            uint8_t w[4];
+            uint32_t r8 = env->gregs[8] & 0xffffffff;
+            memcpy(w, &r8, 4);
+            cpu_memory_rw_debug(cs, env->gregs[15] & 0xffffffff, w, 4, 1);
+        }
+        {
+            static int nb;
+            if (nb++ < 12) {
+                char nm[40] = { 0 };
+                cpu_memory_rw_debug(cs, env->gregs[4] & 0xffffffff,
+                                    (uint8_t *)nm, 24, 0);
+                fprintf(stderr, "MMCS-FSDBYNAME: OUTER hit pc=%08x r4=%08x "
+                        "(name %.24s?) r5=%08x r6=%08x\n",
+                        env->pc, env->gregs[4] & 0xffffffff, nm,
+                        env->gregs[5] & 0xffffffff,
+                        env->gregs[6] & 0xffffffff);
+            }
+        }
+        env->pc += 2;
+        cs->exception_index = -1;
+        return;
+    }
     if (mmcs_ppsh_armed() && cs->exception_index == 0x180) {
         static int nq;
+        static int nedbg;
+        uint32_t qcode = env->gregs[4] & 0xffffffff;
+        if ((qcode & 0xfffff00) == 0x1010000) {
+            nedbg++;
+            if (nedbg < 20 && getenv("MMCS_PPSH_QDBG")) {
+                fprintf(stderr, "MMCS-PPSH-Q: EDBG kcall code=%08x pc=%08x "
+                        "pr=%08x (n=%d)\n", qcode, env->pc, env->pr, nedbg);
+            }
+        }
         if (nq++ < 24 && getenv("MMCS_PPSH_QDBG")) {
             fprintf(stderr, "MMCS-PPSH-Q: kcall pc=%08x pr=%08x r4=%08x "
                     "r5=%08x MD=%d\n", env->pc, env->pr,
