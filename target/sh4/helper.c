@@ -1156,6 +1156,24 @@ void superh_cpu_do_interrupt(CPUState *cs)
             env->pc += 2;
             cs->exception_index = -1;
             return;
+        } else if (env->tra == (0x7Bu << 2)) {
+            /* 0x9083e1ec: mov.l r8,@-r15 (the RunApps's prologue) */
+            env->gregs[15] -= 4;
+            {
+                uint8_t w[4];
+                uint32_t r8 = env->gregs[8] & 0xffffffff;
+                memcpy(w, &r8, 4);
+                cpu_memory_rw_debug(cs, env->gregs[15] & 0xffffffff,
+                                    w, 4, 1);
+            }
+            static int n7b;
+            if (n7b++ < 8) {
+                fprintf(stderr, "MMCS-ROOT: RUNAPPS hit (pc=%08x) - THE "
+                        "LAUNCH BEGINS\n", env->pc);
+            }
+            env->pc += 2;
+            cs->exception_index = -1;
+            return;
         }
     }
     /* L82/S404 (the W0EV's call-site path): the W0's wait trap at
