@@ -8567,6 +8567,22 @@ static void mmcs_init(MachineState *machine)
             fprintf(stderr, "MMCS: W0EV call-site trap @ROM 0x9094c016 "
                     "(trapa #0x78 - the W0's wait)\n");
         }
+        /* L82/S408 (the census's verdict: the filesys child ABSENT!):
+         * the ROOT's diagnostic — the create-park (0x9082ceac, the
+         * interlock!) + the ThreadStart (0x90835f14, the child's birth!)
+         * trap'd — the creation path's fate named. */
+        if (getenv("MMCS_ROOTDBG")) {
+            uint8_t *fbr = memory_region_get_ram_ptr(flash);
+            /* 0x9082ceac: mov.l @(8,r5),r4? read the disasm first — use
+             * the KNOWN sites' first instructions; the park site's insn
+             * per static14: the region's start. Trap at the park's +0
+             * (displaced per disasm) and ThreadStart's +0. */
+            *(uint16_t *)(fbr + (0x9082ceac - 0x90800000)) = 0xC379;
+            *(uint16_t *)(fbr + (0x90835f14 - 0x90800000)) = 0xC37A;
+            fprintf(stderr, "MMCS: ROOTDBG traps @ROM 0x9082ceac "
+                    "(#0x79 the create-park) + 0x90835f14 (#0x7A the "
+                    "ThreadStart)\n");
+        }
         if (getenv("MMCS_REGFIX")) {
             cpu->env.mmcs_regfix_active = 1;
             /* Phase-0 bootstrap: patch the ordinal-461 stub (RegQueryValueExW

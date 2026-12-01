@@ -1116,6 +1116,48 @@ void superh_cpu_do_interrupt(CPUState *cs)
     /* L82/S401 (the static33's B, the diagnostic): the OUTER's
      * trapa #0x74 (the displaced mov.l r8,@-r15 at 0x908367a4) —
      * emulate the instruction, print the hit + the load's name. */
+    /* L82/S408 (the census's verdict: the filesys child ABSENT!):
+     * the ROOT's catches — the create-park (0x9082ceac, the displaced
+     * `mov.l 0x9082d048,r3` = the pool load) + the ThreadStart
+     * (0x90835f14, the displaced `mov.l r8,@-r15` = the push). */
+    if (getenv("MMCS_ROOTDBG")
+        && cs->exception_index == 0x160) {
+        if (env->tra == (0x79u << 2)) {
+            /* 0x9082ceac: mov.l 0x9082d048,r3 (the pool load) */
+            uint8_t w[4];
+            if (cpu_memory_rw_debug(cs, 0x9082d048, w, 4, 0) == 0) {
+                uint32_t v;
+                memcpy(&v, w, 4);
+                env->gregs[3] = v;
+            }
+            static int n79;
+            if (n79++ < 16) {
+                fprintf(stderr, "MMCS-ROOT: CREATE-PARK hit (pc=%08x "
+                        "r5=%08x)\n", env->pc, env->gregs[5] & 0xffffffff);
+            }
+            env->pc += 2;
+            cs->exception_index = -1;
+            return;
+        } else if (env->tra == (0x7Au << 2)) {
+            /* 0x90835f14: mov.l r8,@-r15 */
+            env->gregs[15] -= 4;
+            {
+                uint8_t w[4];
+                uint32_t r8 = env->gregs[8] & 0xffffffff;
+                memcpy(w, &r8, 4);
+                cpu_memory_rw_debug(cs, env->gregs[15] & 0xffffffff,
+                                    w, 4, 1);
+            }
+            static int n7a;
+            if (n7a++ < 16) {
+                fprintf(stderr, "MMCS-ROOT: THREAD-START hit (pc=%08x) - "
+                        "A CHILD IS BORN\n", env->pc);
+            }
+            env->pc += 2;
+            cs->exception_index = -1;
+            return;
+        }
+    }
     /* L82/S404 (the W0EV's call-site path): the W0's wait trap at
      * 0x9094c016 — the displaced `mov.l @r10,r4` emulated, then the
      * wait ANSWERED (r0 = WAIT_OBJECT_0, pc = 0x9094c01e the return!)
