@@ -1116,6 +1116,30 @@ void superh_cpu_do_interrupt(CPUState *cs)
     /* L82/S401 (the static33's B, the diagnostic): the OUTER's
      * trapa #0x74 (the displaced mov.l r8,@-r15 at 0x908367a4) —
      * emulate the instruction, print the hit + the load's name. */
+    /* L82/S410 (the static37's fix — THE NULL-ARM SYNTHESIS, the
+     * KAPIFIX-1b class): the c002808e-class fault (the kernel-mode
+     * indexed slot-walk load with the base in page 0) answered with
+     * r3 := 0, pc += 2 — the vendor's OWN NULL arm (0x908d3090: tst
+     * r3,r3; bt -> mov #0,r3) continues the walk. THE EXIT GATE's
+     * fix: MAIN's slot-walk un-stuck -> the boot tail's
+     * CreateKernelThread(RunApps) reached -> THE LAUNCH BEGINS! */
+    if ((cs->exception_index == 0x040 || cs->exception_index == 0x0a0)
+        && (env->sr & (1u << SR_MD))
+        && (env->pc & 0xffffffff) == 0xc002808e
+        && env->gregs[0] < 0x1000) {
+        env->gregs[3] = 0;        /* the NULL arm's answer */
+        env->pc += 2;             /* skip the faulting load */
+        cs->exception_index = -1;
+        {
+            static int nna;
+            if (nna++ < 8) {
+                fprintf(stderr, "MMCS-NULLARM: the c002808e slot-load "
+                        "answered (r0=%08x tea=%08x) - the walk "
+                        "continues\n", env->gregs[0], env->tea);
+            }
+        }
+        return;
+    }
     /* L82/S408 (the census's verdict: the filesys child ABSENT!):
      * the ROOT's catches — the create-park (0x9082ceac, the displaced
      * `mov.l 0x9082d048,r3` = the pool load) + the ThreadStart
