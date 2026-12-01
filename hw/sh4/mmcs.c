@@ -7000,6 +7000,8 @@ struct MmcsSnap {
     uint32_t pgown_nins, pgown_npin, pgown_novr;
     struct mmcs_l16_ent l16[MMCS_L16_MAX];
     int32_t l19_armed, l26_armed, l32_armed, l36_armed, l37_armed;
+    /* rides the mmcs/machine-subsec-demo SUBSECTION (not the base stream) */
+    uint32_t subsec_demo_loads;
     uint32_t l19_cadence, l26_cadence, l32_cadence, l36_cadence;
     uint32_t l37_cadence;
     uint32_t l19_max, l26_max, l32_max, l36_max, l37_max;
@@ -7351,6 +7353,26 @@ int mmcs_l70ks_on(void)
     return on;
 }
 
+/* --- the demo subsection: one uint32 of state behind an env knob -------
+ * The field lives in struct MmcsSnap (a subsection receives the parent's
+ * opaque; adding a struct field is harmless -- only the STREAM layout of the
+ * base description must stay frozen). */
+static bool mmcs_subsec_demo_needed(void *opaque)
+{
+    return getenv("MMCS_VMSTATE_SUBSEC_DEMO") != NULL;
+}
+
+static const VMStateDescription vmstate_mmcs_subsec_demo = {
+    .name = "mmcs/machine-subsec-demo",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = mmcs_subsec_demo_needed,
+    .fields = (VMStateField[]) {
+        VMSTATE_UINT32(subsec_demo_loads, struct MmcsSnap),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static int mmcs_machine_post_load(void *opaque, int version_id)
 {
     struct MmcsSnap *s = opaque;
@@ -7463,6 +7485,12 @@ static int mmcs_machine_post_load(void *opaque, int version_id)
             mmcs_l16_ents[0].pending, mmcs_l16_ents[0].daemon,
             mmcs_l26_armed, mmcs_l32_armed, mmcs_l26_total,
             mmcs_l32_total);
+    if (mmcs_subsec_demo_needed(NULL)) {
+        s->subsec_demo_loads++;
+        fprintf(stderr, "MMCS-SUBSEC-DEMO: the mmcs/machine-subsec-demo "
+                "subsection loaded (loads=%u) - the base section untouched\n",
+                s->subsec_demo_loads);
+    }
     return 0;
 }
 
@@ -7578,7 +7606,21 @@ static const VMStateDescription vmstate_mmcs_snap = {
         VMSTATE_INT32(tick_live, struct MmcsSnap),
         VMSTATE_INT32(hdevt_pending, struct MmcsSnap),
         VMSTATE_END_OF_LIST()
-    }
+    },
+    /* THE SUBSECTION DISCIPLINE (2026-12-01, the rate-of-progress rung 4):
+     * never append a field to this base description again -- every appended
+     * field changes the section's byte layout and invalidates EVERY vmstate
+     * ever saved (the 2026-11-29 kernel-phase snapshot died this way to the
+     * 12-01 split, and every fork landing forces a chain rebuild). New knob
+     * state rides a SUBSECTION with a .needed predicate: the base section's
+     * layout stays frozen, the subsection is only present in the stream when
+     * its knob is armed, and old streams keep loading (QEMU skips absent
+     * subsections whose .needed is false at load). The demo subsection below
+     * carries the pattern; copy it for the next knob. */
+    .subsections = (const VMStateDescription *[]) {
+        &vmstate_mmcs_subsec_demo,
+        NULL,
+    },
 };
 
 
