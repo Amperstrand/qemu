@@ -2303,6 +2303,14 @@ static void sh4_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
             gen_helper_mmcs_loadlib_exit(tcg_env);
         } else if (dcbase->pc_next == 0xc003c690 || dcbase->pc_next == 0x908e7690) {
             gen_helper_mmcs_imports_entry(tcg_env);
+        } else if (dcbase->pc_next == 0x908365fc) {
+            gen_helper_mmcs_loadone_entry(tcg_env);
+        } else if (dcbase->pc_next == 0x90836748) {
+            gen_helper_mmcs_loadone_exit(tcg_env);
+        } else if (dcbase->pc_next == 0x9086761c || dcbase->pc_next == 0x4002561c) {
+            gen_helper_mmcs_localalloc_entry(tcg_env);
+        } else if (dcbase->pc_next == 0x9086765a || dcbase->pc_next == 0x4002565a) {
+            gen_helper_mmcs_localalloc_exit(tcg_env);
         }
     }
 

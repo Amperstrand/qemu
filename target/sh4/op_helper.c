@@ -577,3 +577,35 @@ void HELPER(mmcs_imports_entry)(CPUSH4State *env)
     narrow[nn] = 0;
     fprintf(stderr, "MMCS-IMPORTS: walk pMod=%08x wFlags=%04x name=%s\n", pmod, flags, narrow);
 }
+
+/* MMCS fork (2026-12-02): LoadOneLibrary (0x908365fc: r4 = the UTF-16 name,
+ * r5/r6 = flags) entry/exit trace -- the kernel's SINGLE by-name loader (every
+ * boot module, FS DLL and process dependency passes through it; the public
+ * NKLoadLibraryEx is only one caller). Exit at the single result point
+ * 0x90836748 (r8 = the module pointer). */
+void HELPER(mmcs_loadone_entry)(CPUSH4State *env)
+{
+    mmcs_print_wname(env, env->gregs[4], "loadone");
+}
+
+void HELPER(mmcs_loadone_exit)(CPUSH4State *env)
+{
+    fprintf(stderr, "MMCS-MODNAME2:   -> loadone result r8=%08x\n", env->gregs[8]);
+}
+
+/* MMCS fork (2026-12-02): the user-mode LocalAlloc entry (ROM 0x9086761c /
+ * servant 0x4002561c): r4 = uFlags, r5 = uBytes. The import walk's
+ * AllocateUserModule calls LocalAlloc(LMEM_FIXED=0, 60) but the unit's code
+ * does NOT set r4 -- it relies on r4 == 0 after the preceding kcall. */
+void HELPER(mmcs_localalloc_entry)(CPUSH4State *env)
+{
+    fprintf(stderr, "MMCS-LOCALALLOC: flags=%08x bytes=%08x pr=%08x\n",
+            env->gregs[4], env->gregs[5], env->pr);
+}
+
+/* MMCS fork (2026-12-02): the user-mode LocalAlloc exit (ROM 0x9086765a, the
+ * bra target before the epilogue): r2 = the result. */
+void HELPER(mmcs_localalloc_exit)(CPUSH4State *env)
+{
+    fprintf(stderr, "MMCS-LOCALALLOC:   -> result=%08x\n", env->gregs[2]);
+}
