@@ -97,6 +97,7 @@ void hmp_mmcs_touch(Monitor *mon, const QDict *qdict);
 void hmp_mmcs_swipe(Monitor *mon, const QDict *qdict);
 void hmp_mmcs_key(Monitor *mon, const QDict *qdict);
 void hmp_mmcs_reverse(Monitor *mon, const QDict *qdict);
+void hmp_mmcs_frame(Monitor *mon, const QDict *qdict);
 void hmp_mmcs_input_info(Monitor *mon, const QDict *qdict);
 void hmp_mouse_set(Monitor *mon, const QDict *qdict);
 void hmp_sendkey(Monitor *mon, const QDict *qdict);

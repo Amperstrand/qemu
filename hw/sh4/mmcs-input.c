@@ -822,6 +822,58 @@ void mmcs_in_vehicle_init(void)
             "temp=%d)\n", mmcs_veh_speed, mmcs_veh_temp_raw);
 }
 
+/* 2026-12-02 (the emulated-car transport adapter, docs/2026-12-02-THE-EMULATED-CAR.md
+ * adapter 2): a GENERIC frame verb -- push raw wire bytes into the SCIF1
+ * RX ring so the host-side vehicle simulator (scripts/virtual_vehicle ->
+ * micon_frame.py) drives the sub-CPU link through the monitor socket, the
+ * same way ux_drive.py drives the touch/key verbs. One space-separated hex
+ * string per call (a whole wire frame, or a control byte such as ENQ 05).
+ * No validation of the frame beyond the length: the guest's own parser is
+ * the validator (the S160 law). */
+void hmp_mmcs_frame(Monitor *mon, const QDict *qdict)
+{
+    const char *hex = qdict_get_str(qdict, "hex");
+    uint8_t f[512];
+    int n = 0;
+
+    if (!mmcs_in_hmp_ready(mon)) {
+        return;
+    }
+    while (*hex && n < (int)sizeof(f)) {
+        unsigned b;
+        while (*hex == ' ') {
+            hex++;
+        }
+        if (!*hex) {
+            break;
+        }
+        if (sscanf(hex, "%2x", &b) != 1) {
+            monitor_printf(mon, "mmcs_frame: bad hex at '%s'\n", hex);
+            return;
+        }
+        f[n++] = (uint8_t)b;
+        hex += 2;
+    }
+    if (n == 0) {
+        monitor_printf(mon, "mmcs_frame: no bytes\n");
+        return;
+    }
+    if (mmcs_in_rcnt + n > MMCS_IN_RING) {
+        monitor_printf(mon, "mmcs_frame: ring full (%u+%u > %u)\n",
+                       mmcs_in_rcnt, n, MMCS_IN_RING);
+        return;
+    }
+    for (int j = 0; j < n; j++) {
+        mmcs_in_ring[mmcs_in_rhead] = f[j];
+        mmcs_in_rhead = (mmcs_in_rhead + 1) % MMCS_IN_RING;
+    }
+    mmcs_in_rcnt += n;
+    mmcs_in_frames++;
+    mmcs_in_bytes += n;
+    monitor_printf(mon, "mmcs_frame: %d bytes queued (rcnt=%u)\n", n,
+                   mmcs_in_rcnt);
+}
+
 void hmp_mmcs_input_info(Monitor *mon, const QDict *qdict)
 {
     if (!mmcs_in_hmp_ready(mon)) {

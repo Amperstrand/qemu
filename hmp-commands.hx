@@ -837,6 +837,21 @@ SRST
 ERST
 
     {
+        .name       = "mmcs_frame",
+        .args_type  = "hex:s",
+        .params     = "hex-bytes",
+        .help       = "MMCS: queue raw sub-CPU-link wire bytes (hex) into the SCIF1 RX ring",
+        .cmd        = hmp_mmcs_frame,
+    },
+
+SRST
+``mmcs_frame`` *hex-bytes*
+  Queue raw wire bytes (a space-separated hex string: a whole MiconMsg
+  frame or a control byte such as the ENQ 05) into the SCIF1 RX ring --
+  the transport seam for the host-side vehicle simulator.
+ERST
+
+    {
         .name       = "mmcs_input_info",
         .args_type  = "",
         .params     = "",
