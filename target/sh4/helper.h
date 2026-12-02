@@ -41,3 +41,8 @@ DEF_HELPER_FLAGS_2(ftrc_FT, TCG_CALL_NO_WG, i32, env, f32)
 DEF_HELPER_FLAGS_2(ftrc_DT, TCG_CALL_NO_WG, i32, env, f64)
 DEF_HELPER_3(fipr, void, env, i32, i32)
 DEF_HELPER_2(ftrv, void, env, i32)
+/* MMCS fork (2026-12-02): the LDRGetModByName entry/exit trace helpers */
+DEF_HELPER_1(mmcs_modname_entry, void, env)
+DEF_HELPER_1(mmcs_modname_exit, void, env)
+/* MMCS fork (2026-12-02): the fast-memset helper for the kstack-fill loop at 0x90809c34 */
+DEF_HELPER_1(mmcs_fastmemset_a, void, env)

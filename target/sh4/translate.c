@@ -2183,6 +2183,37 @@ static void decode_gusa(DisasContext *ctx, CPUSH4State *env)
 }
 #endif
 
+/* MMCS fork (2026-12-02): the LDRGetModByName entry/exit trace hooks
+ * (MMCS_MODNAME2, default off) -- a helper emitted before the first insn of
+ * the TB starting at the function entry (0x908351a4) and at its single
+ * result point (0x90835230). ROM breakpoints never fire in this machine and
+ * user-window ones are wiped by lazy page-ins: the tape is the instrument. */
+/* MMCS fork (2026-12-02): THE FAST-MEMSET fast path (MMCS_FASTMEMSET). When
+ * a TB starts at the kstack-fill loop head 0x90809c34, emit the helper that
+ * performs the whole loop (exact store/pc/T semantics, faults exact) and
+ * exit, instead of translating the ~9M-iterations-per-minute loop into TCG. */
+static int mmcs_fastmemset_on;
+static bool mmcs_fastmemset_enabled(void)
+{
+    static int probed;
+    if (!probed) {
+        probed = 1;
+        mmcs_fastmemset_on = getenv("MMCS_FASTMEMSET") != NULL;
+    }
+    return mmcs_fastmemset_on;
+}
+
+static int mmcs_modname2_on;
+static bool mmcs_modname2_enabled(void)
+{
+    static int probed;
+    if (!probed) {
+        probed = 1;
+        mmcs_modname2_on = getenv("MMCS_MODNAME2") != NULL;
+    }
+    return mmcs_modname2_on;
+}
+
 static void sh4_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
 {
     DisasContext *ctx = container_of(dcbase, DisasContext, base);
@@ -2245,6 +2276,56 @@ static void sh4_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
 {
     CPUSH4State *env = cpu_env(cs);
     DisasContext *ctx = container_of(dcbase, DisasContext, base);
+
+    if (unlikely(dcbase->num_insns == 1 && mmcs_fastmemset_enabled()
+                 && !dcbase->plugin_enabled && dcbase->pc_next == 0x90809c34)) {
+        static int fm_n;
+        gen_helper_mmcs_fastmemset_a(tcg_env);
+        tcg_gen_exit_tb(NULL, 0);
+        dcbase->pc_next += 2;
+        ctx->base.is_jmp = DISAS_NORETURN;
+        if (fm_n++ < 2) {
+            fprintf(stderr, "MMCS-FASTMEMSET: fast path translated at 90809c34\n");
+        }
+        return;
+    }
+    if (unlikely(dcbase->num_insns == 1 && getenv("MMCS_TBTRACE")
+                 && dcbase->pc_next >= 0x90809c20 && dcbase->pc_next <= 0x90809c50)) {
+        static int fmh;
+        if (fmh++ < 4) {
+            fprintf(stderr, "MMCS-TBTRACE: loop-A region TB start %08x\n", dcbase->pc_next);
+        }
+    }
+    if (unlikely(dcbase->num_insns == 1 && getenv("MMCS_TBTRACE")
+                 && dcbase->pc_next >= 0x90822e00 && dcbase->pc_next <= 0x90822e30)) {
+        static int fmh2;
+        if (fmh2++ < 4) {
+            fprintf(stderr, "MMCS-TBTRACE: loop-B region TB start %08x\n", dcbase->pc_next);
+        }
+    }
+    if (unlikely(dcbase->num_insns == 1 && getenv("MMCS_TBTRACE")
+                 && (dcbase->pc_next == 0x908232f0          /* the trap entry */
+                     || dcbase->pc_next == 0x908351a4       /* LDRGetModByName */
+                     || dcbase->pc_next == 0x9082be5c       /* PROCReadPEHeader */
+                     || dcbase->pc_next == 0x9082c404       /* PROCGetModName */
+                     || dcbase->pc_next == 0x90835bb0       /* ThreadStart nbhd */
+                     || dcbase->pc_next == 0x9082cbf4))) {  /* the create path */
+        static uint32_t tbn[8];
+        static const uint32_t tba[8] = {0x908232f0, 0x908351a4, 0x9082be5c, 0x9082c404, 0x90835bb0, 0x9082cbf4, 0, 0};
+        for (int k = 0; k < 6; k++) {
+            if (dcbase->pc_next == tba[k] && tbn[k]++ < 3) {
+                fprintf(stderr, "MMCS-TBTRACE: TB starts at %08x\n", dcbase->pc_next);
+            }
+        }
+    }
+    if (unlikely(dcbase->num_insns == 1 && mmcs_modname2_enabled()
+                 && !dcbase->plugin_enabled)) {
+        if (dcbase->pc_next == 0x908351a4) {
+            gen_helper_mmcs_modname_entry(tcg_env);
+        } else if (dcbase->pc_next == 0x90835230) {
+            gen_helper_mmcs_modname_exit(tcg_env);
+        }
+    }
 
 #ifdef CONFIG_USER_ONLY
     if (unlikely(ctx->envflags & TB_FLAG_GUSA_MASK)
