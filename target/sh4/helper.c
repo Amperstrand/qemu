@@ -829,6 +829,31 @@ void superh_cpu_do_interrupt(CPUState *cs)
                 env->sr, env->ssr, env->spc, env->gregs[15],
                 env->gregs[4], env->gregs[5], env->gregs[6], env->gregs[7],
                 env->pr);
+        /* MMCS_MODNAME (2026-12-02, the first-child-death spike): at the
+         * LDRGetModByName kcall (slot 0xfffff9d1, r5 = the UTF-16 name in
+         * the caller's context) print the name, bounded -- so the module
+         * lookup that returns NULL is NAMED in the tape instead of inferred
+         * from a flaky user-window breakpoint. Default off. */
+        if (getenv("MMCS_MODNAME") && (env->pc & 0xffffffffu) == 0xfffff9d1u
+            && env->gregs[5] > 0x1000) {
+            uint16_t wname[48];
+            int nn = 0;
+            if (cpu_memory_rw_debug(cs, env->gregs[5], (uint8_t *)wname,
+                                    sizeof wname, 0) == 0) {
+                char narrow[49];
+                for (; nn < 48 && wname[nn]; nn++) {
+                    narrow[nn] = (wname[nn] >= 0x20 && wname[nn] <= 0x7e)
+                        ? (char)wname[nn] : '?';
+                }
+                narrow[nn] = 0;
+                fprintf(stderr, "MMCS-MODNAME: LDRGetModByName r4=%08x "
+                        "name=%s\n", env->gregs[4], narrow);
+            } else {
+                fprintf(stderr, "MMCS-MODNAME: LDRGetModByName r4=%08x "
+                        "name@%08x unreadable\n", env->gregs[4],
+                        env->gregs[5]);
+            }
+        }
         /* MMCS_SLOTTRACE (L33): for slot-class traps, decode the vendor
          * method index (idx = (pc - 0xfffffe01) >> 1; the exception entry
          * 0x90822a98 computes exactly this) and the trampoline head's
