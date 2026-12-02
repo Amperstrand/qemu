@@ -422,4 +422,5 @@ static inline void cpu_get_tb_cpu_state(CPUSH4State *env, vaddr *pc,
 #endif
 }
 
+
 #endif /* SH4_CPU_H */

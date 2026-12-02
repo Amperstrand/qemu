@@ -2188,21 +2188,6 @@ static void decode_gusa(DisasContext *ctx, CPUSH4State *env)
  * the TB starting at the function entry (0x908351a4) and at its single
  * result point (0x90835230). ROM breakpoints never fire in this machine and
  * user-window ones are wiped by lazy page-ins: the tape is the instrument. */
-/* MMCS fork (2026-12-02): THE FAST-MEMSET fast path (MMCS_FASTMEMSET). When
- * a TB starts at the kstack-fill loop head 0x90809c34, emit the helper that
- * performs the whole loop (exact store/pc/T semantics, faults exact) and
- * exit, instead of translating the ~9M-iterations-per-minute loop into TCG. */
-static int mmcs_fastmemset_on;
-static bool mmcs_fastmemset_enabled(void)
-{
-    static int probed;
-    if (!probed) {
-        probed = 1;
-        mmcs_fastmemset_on = getenv("MMCS_FASTMEMSET") != NULL;
-    }
-    return mmcs_fastmemset_on;
-}
-
 static int mmcs_modname2_on;
 static bool mmcs_modname2_enabled(void)
 {
@@ -2277,18 +2262,6 @@ static void sh4_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     CPUSH4State *env = cpu_env(cs);
     DisasContext *ctx = container_of(dcbase, DisasContext, base);
 
-    if (unlikely(dcbase->num_insns == 1 && mmcs_fastmemset_enabled()
-                 && !dcbase->plugin_enabled && dcbase->pc_next == 0x90809c34)) {
-        static int fm_n;
-        gen_helper_mmcs_fastmemset_a(tcg_env);
-        tcg_gen_exit_tb(NULL, 0);
-        dcbase->pc_next += 2;
-        ctx->base.is_jmp = DISAS_NORETURN;
-        if (fm_n++ < 2) {
-            fprintf(stderr, "MMCS-FASTMEMSET: fast path translated at 90809c34\n");
-        }
-        return;
-    }
     if (unlikely(dcbase->num_insns == 1 && getenv("MMCS_TBTRACE")
                  && dcbase->pc_next >= 0x90809c20 && dcbase->pc_next <= 0x90809c50)) {
         static int fmh;

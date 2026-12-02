@@ -27,6 +27,8 @@
 
 #if !defined(CONFIG_USER_ONLY)
 #include "hw/sh4/sh_intc.h"
+#include "exec/memory.h"
+#include "exec/address-spaces.h"
 #include "sysemu/runstate.h"
 #include "migration/vmstate.h"
 #include "migration/register.h"
@@ -84,6 +86,7 @@ uint32_t mmcs_fsvt_cell_debug(uint32_t cell);
 uint32_t mmcs_fsvt_p1(void);
 #include "hw/sh4/mmcs-regvt.h"
 #include "hw/sh4/mmcs-ppsh.h"
+
 /* MMCS fork (L29): MMCS_REGVT — the FileSys api-set REGISTRY methods
  * service (hw/sh4/mmcs.c parses the real default.reg hive; the hook
  * below synthesizes the registered set's method answers at register
