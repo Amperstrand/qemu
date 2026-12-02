@@ -664,13 +664,20 @@ int mmcs_pgown_fill(CPUSH4State *env, uint32_t address, uint32_t *pa,
         havetrace = tv && *tv;
         traceva = tv ? (uint32_t)strtoul(tv, NULL, 16) : 0;
     }
+    int _tr_cls = mmcs_pgown_class(address & ~0xFFFu);
+    uint32_t _tr_key = (_tr_cls == 2) ? MMCS_PGOWN_ASID_SHARED : (env->pteh & PTEH_ASID_MASK);
+    struct mmcs_pgown_ent *_tr_e = _tr_cls ? mmcs_pgown_find(address & ~0xFFFu, _tr_key) : NULL;
     if (havetrace && (address & ~0xFFFu) == traceva) {
         static int ntr;
         if (ntr++ < 64) {
             fprintf(stderr, "MMCS-PGOWN-TRACE fill va=%08x store=%d "
-                    "prot=%d pa=%08x cls-latch(user_seen)=%d armed=%d\n",
+                    "prot=%d pa=%08x cls-latch(user_seen)=%d armed=%d "
+                    "asid=%02x key=%08x cls=%d pinned=%d epa=%08x\n",
                     (unsigned)address, is_store, prot, *pa,
-                    (int)mmcs_ilkfix_user_seen, mmcs_pgown_armed);
+                    (int)mmcs_ilkfix_user_seen, mmcs_pgown_armed,
+                    (unsigned)(env->pteh & PTEH_ASID_MASK),
+                    _tr_key, _tr_cls, _tr_e ? _tr_e->pinned : -1,
+                    _tr_e ? _tr_e->pa : 0);
         }
     }
     if (!mmcs_pgown_armed) {
@@ -704,7 +711,17 @@ int mmcs_pgown_fill(CPUSH4State *env, uint32_t address, uint32_t *pa,
     }
     if (e->pinned) {
         if (*pa != e->pa) {
-            if (cls == 1 && mmcs_pgown_guest_page(*pa)) {
+            if (cls == 1 && mmcs_pgown_guest_page(*pa)
+                && (is_store || getenv("MMCS_PGOWN_RETIRE_ON_LOAD"))) {
+                /* 2026-12-02 (the first-child-death decode): retire only on a
+                 * STORE. The L34 scenario is a fresh process's first WRITE to
+                 * its own copy; a LOAD landing on a different backing is the
+                 * pager re-serving a LIVE mapping after a kernel kcall round
+                 * trip -- retiring there threw away a live process's pinned
+                 * .data page (coredll's g_hProcessHeap cell 0x4007465c went
+                 * to NULL between two LocalAllocs -> HeapAlloc faulted on
+                 * NULL+0xC -> every launched child's import walk died).
+                 * MMCS_PGOWN_RETIRE_ON_LOAD restores the old behaviour for A/B. */
                 /* L34: PER-PROCESS RETIREMENT. The per-process user
                  * windows got a GUEST-authored remap to a fresh
                  * guest-RAM page — the vendor pager's fresh per-process

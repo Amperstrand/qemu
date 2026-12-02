@@ -599,8 +599,13 @@ void HELPER(mmcs_loadone_exit)(CPUSH4State *env)
  * does NOT set r4 -- it relies on r4 == 0 after the preceding kcall. */
 void HELPER(mmcs_localalloc_entry)(CPUSH4State *env)
 {
-    fprintf(stderr, "MMCS-LOCALALLOC: flags=%08x bytes=%08x pr=%08x\n",
-            env->gregs[4], env->gregs[5], env->pr);
+    /* also read the process local-heap handle cell (coredll .data 0x4007465c)
+     * in the CURRENT user context: the 60-byte import-walk alloc faulted at
+     * HeapAlloc+0x26 on mov.l @(12,r11) with r11 = this handle == NULL */
+    uint32_t hheap = 0;
+    int ok = cpu_memory_rw_debug(env_cpu(env), 0x4007465c, (uint8_t *)&hheap, 4, 0) == 0;
+    fprintf(stderr, "MMCS-LOCALALLOC: flags=%08x bytes=%08x pr=%08x hHeap[cell 4007465c]=%08x%s\n",
+            env->gregs[4], env->gregs[5], env->pr, hheap, ok ? "" : " (unreadable)");
 }
 
 /* MMCS fork (2026-12-02): the user-mode LocalAlloc exit (ROM 0x9086765a, the
