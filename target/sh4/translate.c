@@ -2297,6 +2297,12 @@ static void sh4_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
             gen_helper_mmcs_modname_entry(tcg_env);
         } else if (dcbase->pc_next == 0x90835230) {
             gen_helper_mmcs_modname_exit(tcg_env);
+        } else if (dcbase->pc_next == 0x908367a4) {
+            gen_helper_mmcs_loadlib_entry(tcg_env);
+        } else if (dcbase->pc_next == 0x90836856) {
+            gen_helper_mmcs_loadlib_exit(tcg_env);
+        } else if (dcbase->pc_next == 0xc003c690 || dcbase->pc_next == 0x908e7690) {
+            gen_helper_mmcs_imports_entry(tcg_env);
         }
     }
 

@@ -44,3 +44,6 @@ DEF_HELPER_2(ftrv, void, env, i32)
 /* MMCS fork (2026-12-02): the LDRGetModByName entry/exit trace helpers */
 DEF_HELPER_1(mmcs_modname_entry, void, env)
 DEF_HELPER_1(mmcs_modname_exit, void, env)
+DEF_HELPER_1(mmcs_loadlib_entry, void, env)
+DEF_HELPER_1(mmcs_loadlib_exit, void, env)
+DEF_HELPER_1(mmcs_imports_entry, void, env)

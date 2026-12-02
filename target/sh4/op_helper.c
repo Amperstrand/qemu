@@ -534,3 +534,46 @@ void HELPER(mmcs_modname_exit)(CPUSH4State *env)
 {
     fprintf(stderr, "MMCS-MODNAME2:   -> result r2=%08x\n", env->gregs[2]);
 }
+
+/* MMCS fork (2026-12-02): NKLoadLibraryEx (0x908367a4: r4 = hProc, r5 = the
+ * UTF-16 name) entry/exit trace -- the loader's by-name load path (shell.exe
+ * imports toolhelp.dll; the lookup returns NULL because the import was never
+ * resolved). Exit at the single result point 0x90836856 (r9 = the result). */
+void HELPER(mmcs_loadlib_entry)(CPUSH4State *env)
+{
+    mmcs_print_wname(env, env->gregs[5], "loadlib");
+}
+
+void HELPER(mmcs_loadlib_exit)(CPUSH4State *env)
+{
+    fprintf(stderr, "MMCS-MODNAME2:   -> loadlib result r9=%08x\n", env->gregs[9]);
+}
+
+/* MMCS fork (2026-12-02): ImportAndCallDllMain (k.coredll 0xc003c690 / ROM
+ * 0x908e7690) entry trace -- r4 = pMod; prints the module's name
+ * ([[pMod+8]+112], the walk helper's own name field) and wFlags (+14). */
+void HELPER(mmcs_imports_entry)(CPUSH4State *env)
+{
+    CPUState *cs = env_cpu(env);
+    uint32_t pmod = env->gregs[4], p8 = 0, namep = 0;
+    uint16_t flags = 0;
+    uint16_t wname[40];
+    char narrow[41];
+    int nn = 0;
+    if (pmod < 0x1000) {
+        fprintf(stderr, "MMCS-IMPORTS: walk requested for pMod=NULL\n");
+        return;
+    }
+    cpu_memory_rw_debug(cs, pmod + 14, (uint8_t *)&flags, 2, 0);
+    cpu_memory_rw_debug(cs, pmod + 8, (uint8_t *)&p8, 4, 0);
+    if (p8) {
+        cpu_memory_rw_debug(cs, p8 + 112, (uint8_t *)&namep, 4, 0);
+    }
+    if (namep > 0x1000 && cpu_memory_rw_debug(cs, namep, (uint8_t *)wname, sizeof wname, 0) == 0) {
+        for (; nn < 40 && wname[nn]; nn++) {
+            narrow[nn] = (wname[nn] >= 0x20 && wname[nn] <= 0x7e) ? (char)wname[nn] : '?';
+        }
+    }
+    narrow[nn] = 0;
+    fprintf(stderr, "MMCS-IMPORTS: walk pMod=%08x wFlags=%04x name=%s\n", pmod, flags, narrow);
+}
