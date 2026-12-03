@@ -237,7 +237,7 @@ static bool mmcs_plausible_code(uint32_t va)
 /* MMCS fork (raise-site audit, 2026-12-03; the S255/S257 defect class):
  * MMCS_RAISE_GUARD -- the raise-site resume-target guard. Every fork
  * service in superh_cpu_do_interrupt that CONSUMES an exception at the
- * raise site (cs->exception_index = -1 BEFORE the stock vector path)
+ * raise site (exception_index cleared BEFORE the stock vector path)
  * and "returns" the guest to a register owes that register a liveness
  * proof. At a raise site env->spc/env->ssr are the PREVIOUS exception's
  * values (S255: APIFIX resumed at spc and the guest re-issued one kcall
