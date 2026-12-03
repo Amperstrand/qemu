@@ -2355,10 +2355,21 @@ fileview_done:;
          * slot address IS the syscall entry. Returning = set r0 and
          * RET via the saved PR in the caller's stack frame. But the
          * SH4 exception already saved SPC/SSR; the simplest correct
-         * "return" = restore SPC/SSR (undo the trap) and set r0. */
+         * "return" = restore SPC/SSR (undo the trap) and set r0.
+         *
+         * S255 (2026-12-03) CORRECTION: this service runs at the RAISE
+         * site, BEFORE sh4_cpu_do_interrupt, so env->spc/env->ssr are
+         * the PREVIOUS exception's return pc/SR -- not "post-jsr".
+         * Resuming there re-executed the caller's post-call tail, which
+         * re-issued the kcall: 3,060,691 identical RegOpenKeyExW
+         * (0xffff55d3) traps in 16 s (coredll's inject-DLL loader,
+         * ~205k/s) -- the landed world's whole park, and (Observed via
+         * MMCS_L69AP's origin) the S220 appverifier spin. The stock
+         * kernel answers the same kcall once and resumes at pr. Return
+         * to pr like MMCS_L69AP; SR is the thread's live SR here (the
+         * trap was never taken), so it is left alone. */
         env->gregs[0] = 0;              /* return value: success/NULL */
-        env->pc = env->spc;             /* saved PC (post-jsr) */
-        env->sr = env->ssr;             /* saved SR */
+        env->pc = env->pr;              /* the jsr's own return site */
         cs->exception_index = -1;
         return;
     }
@@ -2805,10 +2816,26 @@ fileview_done:;
         }
     }
 
+    /* MMCS fork (S255, 2026-12-03): MMCS_KSLOT_ALL=1 widens the re-tag
+     * window from [0xFFFF8000, 4GB) to the WHOLE API slot range (odd
+     * pc >= 0xFFFF0001 = every API set, not just the sets below 64).
+     * DECODE (the MMCS_APIFIX-off A/B: gdb single-step + MMCS_SYSTRACE
+     * timeline): a KERNEL-mode call to a set-84 slot (k.coredll
+     * 0xc003d22e -> 0xffff5545 = set 84 method 94) below the old bound
+     * raised illegal_instruction 0x180, was forwarded as
+     * STATUS_ILLEGAL_INSTRUCTION (the 0xfffffdc7 raise) and killed the
+     * thread -- 16 relaunches in 150 s. The vendor APICall decode is
+     * mode-agnostic and already accepts these slots from USER mode (the
+     * stock kernel answers RegOpenKeyExW at 0xffff55d3 once). Default
+     * off: the preset opts in. */
+    static int kslot_lo = -1;
+    if (kslot_lo < 0) {
+        kslot_lo = getenv("MMCS_KSLOT_ALL") ? (int)0xFFFF0001 : (int)0xFFFF8000;
+    }
     if (env->mmcs_kslot_active && do_exp
         && (cs->exception_index == 0x180 || cs->exception_index == 0x1a0)
         && (env->sr & (1u << SR_MD))
-        && env->pc >= 0xFFFF8000u
+        && env->pc >= (uint32_t)kslot_lo
         && mmcs_ilkfix_user_seen) {
         static int nks;
         if (nks++ < 32) {
