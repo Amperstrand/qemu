@@ -81,6 +81,10 @@
  *                                 kept block (the last 16) -- the
  *                                 guest -> host direction, which stderr
  *                                 only summarised before
+ *   mmcs_gps_rx [staged]          the RX bank as the device holds it
+ *                                 (header + payload, hex), or the staging
+ *                                 buffer -- for host-side loops that have
+ *                                 no guest to copy the block out
  */
 
 #include "qemu/osdep.h"
@@ -604,6 +608,20 @@ void hmp_mmcs_gps_block(Monitor *mon, const QDict *qdict)
                    s->level, s->injected, s->rx_landed, s->rx_dropped);
 }
 
+/* 32 bytes per line, offset in front -- the shape the qtests grep */
+static void mmcs_gps_dump(Monitor *mon, const uint8_t *b, unsigned n)
+{
+    unsigned i, j;
+
+    for (i = 0; i < n; i += 32) {
+        monitor_printf(mon, "  %04x:", i);
+        for (j = i; j < i + 32 && j < n; j++) {
+            monitor_printf(mon, " %02x", b[j]);
+        }
+        monitor_printf(mon, "\n");
+    }
+}
+
 /* the model's state without having to land a block to see a reply */
 void hmp_mmcs_gps_status(Monitor *mon, const QDict *qdict)
 {
@@ -661,13 +679,39 @@ void hmp_mmcs_gps_tx(Monitor *mon, const QDict *qdict)
     monitor_printf(mon, "mmcs_gps_tx: #%lu type=%u len=%u csum=%s -- %u B "
                    "kept (of %lu block(s))\n", s->tx_blocks, b->type, b->len,
                    b->ok ? "ok" : "bad", b->kept, s->tx_blocks);
-    for (i = 0; i < b->kept; i += 32) {
-        unsigned long j;
+    mmcs_gps_dump(mon, b->buf, b->kept);
+}
 
-        monitor_printf(mon, "  %04lx:", i);
-        for (j = i; j < i + 32 && j < b->kept; j++) {
-            monitor_printf(mon, " %02x", b->buf[j]);
-        }
-        monitor_printf(mon, "\n");
+/* the host -> guest direction as it sits in the RX bank, or the staging
+ * buffer: what a guest's receive would copy out */
+void hmp_mmcs_gps_rx(Monitor *mon, const QDict *qdict)
+{
+    const char *which = qdict_get_try_str(qdict, "which");
+    MmcsGpsState *s = mmcs_gps_dev;
+    const uint8_t *bank;
+    unsigned len;
+
+    if (!s) {
+        monitor_printf(mon, "mmcs_gps_rx: GPS link not armed "
+                       "(boot with MMCS_GPS=1)\n");
+        return;
     }
+    if (which && strcmp(which, "staged") == 0) {
+        monitor_printf(mon, "mmcs_gps_rx: %u B staged (for the next "
+                       "mmcs_gps_block without hex):\n", s->staged);
+        mmcs_gps_dump(mon, s->stage, s->staged);
+        return;
+    }
+    bank = mmcs_gps_ram(s) + MMCS_GPS_BANK;
+    len = lduw_le_p(bank + 6);
+    monitor_printf(mon, "mmcs_gps_rx: bank %s -- type=%u xor=%02x len=%u\n",
+                   s->rx_landed == 0 ? "never written" :
+                   (s->reg[0x0c / 4] & STAT_RXV) ? "LANDED (not consumed)" :
+                   "free (last block consumed; its bytes are kept)",
+                   ldl_le_p(bank), bank[5], len);
+    if (len > MMCS_GPS_PAYLOAD_MAX || (len & 3) || len == 0) {
+        monitor_printf(mon, "  (not a block's length: header only)\n");
+        len = 0;
+    }
+    mmcs_gps_dump(mon, bank, MMCS_GPS_HDR + len);
 }

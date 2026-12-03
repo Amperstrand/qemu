@@ -98,6 +98,26 @@ static char *txlog(bool list)
     return qtest_hmp(global_qtest, list ? "mmcs_gps_tx list" : "mmcs_gps_tx");
 }
 
+static char *rxdump(bool staged)
+{
+    return qtest_hmp(global_qtest,
+                     staged ? "mmcs_gps_rx staged" : "mmcs_gps_rx");
+}
+
+/* a block too long for one monitor argument (the 1024-byte buffer caps a
+ * space-separated hex call at ~340 B): staged in 128-byte pieces */
+static char *land_staged(const char *type, const uint8_t *pl, size_t n)
+{
+    size_t off;
+
+    for (off = 0; off < n; off += 128) {
+        g_autofree char *p = payload(hex_of(pl + off, MIN(n - off, 128)));
+
+        g_assert_nonnull(strstr(p, " B staged"));
+    }
+    return block_staged(type);
+}
+
 /* uart_send_block (GPSLib 0xc06cd3ac) through the MMIO window: header,
  * payload, type, go. bad_csum writes the complement of the xor. */
 static void send_block(uint32_t type, const uint8_t *pl, size_t n,
@@ -667,6 +687,140 @@ static void test_trace_limit(void)
     qtest_end();
 }
 
+static void test_rx_dump(void)
+{
+    uint8_t pl[32];
+    unsigned i;
+
+    for (i = 0; i < sizeof(pl); i++) {
+        pl[i] = (uint8_t)(0x11 + 3 * i);
+    }
+    start_gps("1", "0xd60", NULL, "-machine mmcs -S");
+    g_autofree gchar *path = gps_find_dev();
+    qtest_irq_intercept_out_named(global_qtest, path, "irq");
+
+    g_autofree char *e = rxdump(false);
+    g_assert_nonnull(strstr(e, "bank never written -- type=0 xor=00 len=0"));
+    g_autofree char *e2 = rxdump(true);
+    g_assert_nonnull(strstr(e2, "0 B staged"));
+
+    /* the staging buffer, as it will be landed */
+    g_autofree char *p = payload("de ad be ef");
+    g_autofree char *st = rxdump(true);
+    g_assert_nonnull(strstr(st, "4 B staged"));
+    g_assert_nonnull(strstr(st, "  0000: de ad be ef\r"));
+
+    /* the bank: the header the device wrote, then the payload */
+    g_autofree char *b = block("7", hex_of(pl, sizeof(pl)));
+    g_assert_nonnull(strstr(b, "landed"));
+    g_autofree char *d = rxdump(false);
+    g_autofree char *head = g_strdup_printf(
+        "bank LANDED (not consumed) -- type=7 xor=%02x len=32",
+        xor_of(pl, sizeof(pl)));
+    g_assert_nonnull(strstr(d, head));
+    g_autofree char *want = g_strdup_printf(
+        "  0000: 07 00 00 00 00 %02x 20 00 11 14 17 1a",
+        xor_of(pl, sizeof(pl)));
+    g_assert_nonnull(strstr(d, want));
+    g_autofree char *tail = g_strdup_printf(
+        "  0020: %s\r", hex_of(pl + 24, 8));
+    g_assert_nonnull(strstr(d, tail));
+
+    /* consumed: the same bytes, the bank is free for the next block */
+    consume();
+    g_autofree char *d2 = rxdump(false);
+    g_assert_nonnull(strstr(d2, "bank free (last block consumed; its bytes "
+                                "are kept) -- type=7"));
+    g_assert_nonnull(strstr(d2, want));
+    qtest_end();
+}
+
+/* The driver's own sequence, as decoded from GPSLib.dll and nk.exe (the
+ * cites are the lane report's, wave 2 W.2 / W.3): GPSCreate waits for the
+ * port and clears the OAL's gate; the OAL entry sets the gate; the ISR
+ * acks through a 32-bit read-modify-write; the IST reads the size flag,
+ * receives that many bytes, drops the flag, drops RXV, drops LANDED --
+ * and the line falls with the last one. One pass per block size. */
+static void test_driver_contract(void)
+{
+    static const struct {
+        unsigned len;
+        uint32_t flag;
+        const char *receive;        /* GPSLib's receive of this size */
+    } rx[] = {
+        { 0x278, 1u << 1, "0xc06cd2dc" },
+        { 0x240, 1u << 2, "0xc06cd330" },
+        { 32,    1u << 5, "0xc06cd378" },
+    };
+    uint8_t pl[0x278];
+    unsigned k, i;
+
+    start_gps("1", "0xd60", NULL, "-machine mmcs -S");
+    g_autofree gchar *path = gps_find_dev();
+    qtest_irq_intercept_out_named(global_qtest, path, "irq");
+
+    /* GPSCreate (0xc06927c6..0xc06927de): +04 = 0xa5a50000, then a poll
+     * of +0c bits 0-1 for 01 -- the model answers on the first read; the
+     * bits GPSLib reads clear (0xc06ccfa0 / fb8 / fd0, 0xc06cd084 / 0a8):
+     * 2, 3, 4, 22, 23 */
+    w32(0x04, 0xa5a50000);
+    g_assert_cmpuint(r32(0x0c) & 3u, ==, 1u);
+    g_assert_cmpuint(r32(0x0c) & ((7u << 2) | (3u << 22)), ==, 0);
+
+    /* the OAL entry of the channel (nk.exe 0x9080c244) sets +00 bit17;
+     * GPSCreate clears it (0xc06ccf40) */
+    w32(0x00, CTRL_IEN);
+    g_assert_cmpuint(r32(0x00) & CTRL_IEN, ==, CTRL_IEN);
+    w32(0x00, r32(0x00) & ~CTRL_IEN);
+    g_assert_cmpuint(r32(0x00) & CTRL_IEN, ==, 0);
+
+    for (k = 0; k < G_N_ELEMENTS(rx); k++) {
+        const unsigned len = rx[k].len;
+
+        for (i = 0; i < len; i++) {
+            pl[i] = (uint8_t)(0x40 + k + 3 * i);
+        }
+        g_autofree char *r = land_staged("7", pl, len);
+        g_assert_nonnull(strstr(r, " -- landed"));
+        g_assert_true(get_irq(0));
+        g_assert_cmpuint(r32(0x0c), ==, STAT_READY | STAT_RXV);
+        g_assert_cmpuint(r32(0x14), ==, FLAG_LANDED | rx[k].flag);
+
+        /* what the receive will copy: header, then the bytes */
+        g_assert_cmpuint(qtest_readl(global_qtest, RAM + BANK), ==, 7);
+        g_assert_cmpuint(qtest_readb(global_qtest, RAM + BANK + 5), ==,
+                         xor_of(pl, len));
+        g_assert_cmpuint(qtest_readw(global_qtest, RAM + BANK + 6), ==, len);
+        for (i = 0; i < len; i++) {
+            g_assert_cmpuint(qtest_readb(global_qtest, RAM + BANK + 8 + i),
+                             ==, pl[i]);
+        }
+
+        /* the ISR (nk.exe 0x9080c21c): a 32-bit RMW clearing bit17; the
+         * ack leaves the block, the flags and the line alone */
+        w32(0x00, CTRL_IEN);
+        w32(0x00, r32(0x00) & ISR_ACK);
+        g_assert_cmpuint(r32(0x00), ==, 0);
+        g_assert_cmpuint(r32(0x14), ==, FLAG_LANDED | rx[k].flag);
+        g_assert_true(get_irq(0));
+
+        /* the IST (the receive at rx[k].receive): the flag goes, then
+         * RXV (0xc06cd0c0), then LANDED (0xc06cceb0) */
+        w32(0x14, r32(0x14) & ~rx[k].flag);
+        g_assert_cmpuint(r32(0x14), ==, FLAG_LANDED);
+        w32(0x0c, r32(0x0c) & ~STAT_RXV);
+        g_assert_cmpuint(r32(0x0c), ==, STAT_READY);
+        g_assert_true(get_irq(0));              /* held by LANDED */
+        w32(0x14, r32(0x14) & ~FLAG_LANDED);
+        g_assert_cmpuint(r32(0x14), ==, 0);
+        g_assert_false(get_irq(0));
+    }
+    g_autofree char *st = status();
+    g_assert_nonnull(strstr(st, "rx: landed=3 dropped=0"));
+    g_assert_nonnull(strstr(st, "irq=0 inj=3"));
+    qtest_end();
+}
+
 static void test_default_off(void)
 {
     start_gps("0", "0", NULL, "-machine mmcs");
@@ -687,6 +841,10 @@ static void test_default_off(void)
     g_assert_nonnull(strstr(t, "not armed"));
     g_autofree char *tl = txlog(true);
     g_assert_nonnull(strstr(tl, "not armed"));
+    g_autofree char *rd = rxdump(false);
+    g_assert_nonnull(strstr(rd, "not armed"));
+    g_autofree char *rs = rxdump(true);
+    g_assert_nonnull(strstr(rs, "not armed"));
     qtest_end();
 }
 
@@ -705,6 +863,8 @@ int main(int argc, char *argv[])
     qtest_add_func("/mmcs/gps/status", test_status);
     qtest_add_func("/mmcs/gps/tx-log", test_tx_log);
     qtest_add_func("/mmcs/gps/trace-limit", test_trace_limit);
+    qtest_add_func("/mmcs/gps/rx-dump", test_rx_dump);
+    qtest_add_func("/mmcs/gps/driver-contract", test_driver_contract);
     qtest_add_func("/mmcs/gps/default-off", test_default_off);
     return g_test_run();
 }

@@ -103,6 +103,7 @@ void hmp_mmcs_gps_payload(Monitor *mon, const QDict *qdict);
 void hmp_mmcs_gps_block(Monitor *mon, const QDict *qdict);
 void hmp_mmcs_gps_status(Monitor *mon, const QDict *qdict);
 void hmp_mmcs_gps_tx(Monitor *mon, const QDict *qdict);
+void hmp_mmcs_gps_rx(Monitor *mon, const QDict *qdict);
 void hmp_mouse_set(Monitor *mon, const QDict *qdict);
 void hmp_sendkey(Monitor *mon, const QDict *qdict);
 void coroutine_fn hmp_screendump(Monitor *mon, const QDict *qdict);

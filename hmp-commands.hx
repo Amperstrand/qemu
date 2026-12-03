@@ -879,6 +879,13 @@ ERST
         .help       = "MMCS: dump the last block the guest transmitted on the GPS link (hex), or 'list' one line per kept block (needs MMCS_GPS=1)",
         .cmd        = hmp_mmcs_gps_tx,
     },
+    {
+        .name       = "mmcs_gps_rx",
+        .args_type  = "which:s?",
+        .params     = "[staged]",
+        .help       = "MMCS: dump the GPS link's RX bank as the device holds it (header + payload, hex), or 'staged' for the staging buffer (needs MMCS_GPS=1)",
+        .cmd        = hmp_mmcs_gps_rx,
+    },
 
 SRST
 ``mmcs_gps_payload`` *hex-bytes*
@@ -911,6 +918,12 @@ SRST
   Dump the last block the guest transmitted on the GPS link (header and
   payload, hex), or with ``list`` one line per kept block (the last 16).
   Needs MMCS_GPS=1.
+ERST
+
+SRST
+``mmcs_gps_rx`` [staged]
+  Dump the RX bank as the device holds it (header and payload, hex), or
+  with ``staged`` the staging buffer. Needs MMCS_GPS=1.
 ERST
 
     {
