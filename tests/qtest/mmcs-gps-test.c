@@ -345,7 +345,7 @@ static void test_tx_loopback(void)
     qtest_end();
 }
 
-static void test_irq_follows_riie(void)
+static void test_irq_follows_rie(void)
 {
     start_gps("1");
     g_autofree gchar *path = gps_find_dev();
@@ -399,7 +399,7 @@ int main(int argc, char *argv[])
     qtest_add_func("/mmcs/gps/overflow-bounded", test_overflow_bounded);
     qtest_add_func("/mmcs/gps/tx-sink", test_tx_sink);
     qtest_add_func("/mmcs/gps/tx-loopback", test_tx_loopback);
-    qtest_add_func("/mmcs/gps/irq-follows-riie", test_irq_follows_riie);
+    qtest_add_func("/mmcs/gps/irq-follows-rie", test_irq_follows_rie);
     qtest_add_func("/mmcs/gps/default-off", test_default_off);
     return g_test_run();
 }
