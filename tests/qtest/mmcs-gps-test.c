@@ -465,6 +465,60 @@ static void test_irq_inject(void)
     qtest_end();
 }
 
+/* the "inj=" counter of an mmcs_gps_block reply */
+static unsigned long inj_of(const char *reply)
+{
+    const char *p = strstr(reply, "inj=");
+
+    g_assert_nonnull(p);
+    return strtoul(p + 4, NULL, 10);
+}
+
+static void test_irq_reassert(void)
+{
+    /* level semantics: an unacknowledged line is asserted again every
+     * MMCS_GPS_REASSERT ms (default 10) -- the fork's one INTEVT cell
+     * cannot hold a pending event behind the 1 ms tick (live run 1 of
+     * 2026-12-03 lost a one-shot 0xD60 that way). The machine runs
+     * (a paused one has its virtual clock disabled), so the count
+     * carries a lower bound only. */
+    start_gps("1", "0xd60", NULL, "-machine mmcs");
+    g_autofree char *r = block("7", "00 01 02 03");
+    g_assert_nonnull(strstr(r, "landed"));
+    g_assert_cmpuint(inj_of(r), ==, 1);
+    qtest_clock_step(global_qtest, 120 * 1000 * 1000);
+    g_autofree char *r2 = block("7", "00 01 02 03");       /* busy: DROPPED */
+    g_assert_nonnull(strstr(r2, "DROPPED"));
+    g_assert_cmpuint(inj_of(r2), >=, 1 + 12);
+
+    /* the IST ack drops the line (the bank stays valid): silent again */
+    w32(0x14, r32(0x14) & ~FLAG_LANDED);
+    unsigned long inj0 = inj_of(block("7", "00 01 02 03"));
+    qtest_clock_step(global_qtest, 100 * 1000 * 1000);
+    g_assert_cmpuint(inj_of(block("7", "00 01 02 03")), ==, inj0);
+
+    /* released and landed again: exactly one new edge */
+    w32(0x0c, r32(0x0c) & ~STAT_RXV);
+    g_autofree char *r3 = block("7", "00 01 02 03");
+    g_assert_nonnull(strstr(r3, "landed"));
+    g_assert_cmpuint(inj_of(r3), ==, inj0 + 1);
+    consume();
+    qtest_end();
+
+    /* MMCS_GPS_REASSERT=0: wave 2's one shot per rising edge */
+    g_setenv("MMCS_GPS", "1", true);
+    g_setenv("MMCS_GPS_EVT", "0xd60", true);
+    g_unsetenv("MMCS_GPS_IRQGATE");
+    g_setenv("MMCS_GPS_REASSERT", "0", true);
+    qtest_start("-machine mmcs");
+    g_assert_cmpuint(inj_of(block("7", "00 01 02 03")), ==, 1);
+    qtest_clock_step(global_qtest, 100 * 1000 * 1000);
+    g_assert_cmpuint(inj_of(block("7", "00 01 02 03")), ==, 1);
+    consume();
+    qtest_end();
+    g_unsetenv("MMCS_GPS_REASSERT");
+}
+
 static void test_irq_gate(void)
 {
     start_gps("1", "0xd60", "1", "-machine mmcs -S");
@@ -514,6 +568,7 @@ int main(int argc, char *argv[])
     qtest_add_func("/mmcs/gps/rx-size-flags", test_rx_size_flags);
     qtest_add_func("/mmcs/gps/irq-inject", test_irq_inject);
     qtest_add_func("/mmcs/gps/irq-gate", test_irq_gate);
+    qtest_add_func("/mmcs/gps/irq-reassert", test_irq_reassert);
     qtest_add_func("/mmcs/gps/default-off", test_default_off);
     return g_test_run();
 }

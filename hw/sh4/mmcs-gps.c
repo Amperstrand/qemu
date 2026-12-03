@@ -52,12 +52,21 @@
  * value GPS.dll passes to GPSCreate). Injected on every rising edge of
  * the "irq" GPIO: a block landing (level held while +14 bit31 is set) and
  * a TX completion (one shot). MMCS_GPS_EVT=0 disables injection.
+ * Level semantics (wave 3, live runs 2026-12-03): the fork's single INTEVT
+ * cell cannot hold a pending event -- the 1 ms tick injector overwrites an
+ * unconsumed >= 0x400 event, and a live boot lost a one-shot 0xD60 this way
+ * (taken on a second boot). A line the guest has not cleared is therefore
+ * re-asserted every MMCS_GPS_REASSERT ms until the level drops.
  *
  * Env (default OFF -- the default boot never creates the device):
  *   MMCS_GPS=1            create the device
  *   MMCS_GPS_EVT=0xNNN    injected EVT (default 0xd60, 0 = never inject)
  *   MMCS_GPS_IRQGATE=1    inject only while +00 bit17 is set
  *   MMCS_GPS_TRACE=1      log every MMIO access
+ *   MMCS_GPS_REASSERT=<ms> level semantics: while the irq line is high
+ *                         (a landed block not acked, a TX in flight) the
+ *                         EVT is asserted again every <ms> of virtual time
+ *                         (default 10; 0 = one shot per rising edge)
  *
  * HMP:
  *   mmcs_gps_payload <hex>        stage RX payload bytes (max 0x3f8)
@@ -84,6 +93,7 @@
 #define MMCS_GPS_HDR         8
 #define MMCS_GPS_PAYLOAD_MAX (MMCS_GPS_BANK - MMCS_GPS_HDR)
 #define MMCS_GPS_TX_USECS    50
+#define MMCS_GPS_REASSERT_MS 10
 
 /* +00 */
 #define CTRL_TXGO    0x00010000u
@@ -106,12 +116,14 @@ struct MmcsGpsState {
     MemoryRegion ram;
     qemu_irq irq;
     QEMUTimer *txdone;
+    QEMUTimer *reassert;
 
     uint32_t reg[MMCS_GPS_WIN / 4];
     uint8_t stage[MMCS_GPS_PAYLOAD_MAX];
     unsigned staged;
 
     uint32_t evt;
+    unsigned reassert_ms;
     bool gate;
     bool trace;
     bool level;
@@ -136,15 +148,41 @@ static uint32_t mmcs_gps_size_flag(unsigned len)
     }
 }
 
+static void mmcs_gps_assert(MmcsGpsState *s)
+{
+    if (s->evt && (!s->gate || (s->reg[0x00 / 4] & CTRL_IEN))) {
+        mmcs_inject_evt(s->evt);
+        s->injected++;
+    }
+}
+
+/* the line is still high: a real level-triggered source would keep the
+ * INTC request pending, so the event is asserted again (and re-armed) */
+static void mmcs_gps_reassert_cb(void *opaque)
+{
+    MmcsGpsState *s = opaque;
+
+    if (s->level) {
+        mmcs_gps_assert(s);
+        timer_mod(s->reassert, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  (uint64_t)s->reassert_ms * 1000000);
+    }
+}
+
 static void mmcs_gps_update_irq(MmcsGpsState *s)
 {
     int level = !!(s->reg[0x14 / 4] & FLAG_LANDED) ||
                 !!(s->reg[0x00 / 4] & CTRL_TXGO);
 
-    if (level && !s->level && s->evt &&
+    if (level && !s->level) {
+        mmcs_gps_assert(s);
+    }
+    if (level && s->reassert_ms && s->evt &&
         (!s->gate || (s->reg[0x00 / 4] & CTRL_IEN))) {
-        mmcs_inject_evt(s->evt);
-        s->injected++;
+        timer_mod(s->reassert, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  (uint64_t)s->reassert_ms * 1000000);
+    } else {
+        timer_del(s->reassert);
     }
     s->level = level;
     qemu_set_irq(s->irq, level);
@@ -281,6 +319,9 @@ static void mmcs_gps_reset(DeviceState *dev)
     if (s->txdone) {
         timer_del(s->txdone);
     }
+    if (s->reassert) {
+        timer_del(s->reassert);
+    }
     if (s->irq) {
         qemu_set_irq(s->irq, 0);
     }
@@ -298,6 +339,7 @@ static void mmcs_gps_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->ram);
     qdev_init_gpio_out_named(DEVICE(s), &s->irq, "irq", 1);
     s->txdone = timer_new_ns(QEMU_CLOCK_VIRTUAL, mmcs_gps_txdone_cb, s);
+    s->reassert = timer_new_ns(QEMU_CLOCK_VIRTUAL, mmcs_gps_reassert_cb, s);
 }
 
 static void mmcs_gps_class_init(ObjectClass *oc, void *data)
@@ -345,6 +387,7 @@ void mmcs_gps_init(void)
 {
     DeviceState *dev;
     MmcsGpsState *s;
+    const char *e;
 
     dev = qdev_new(TYPE_MMCS_GPS);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
@@ -355,11 +398,18 @@ void mmcs_gps_init(void)
     s->evt = mmcs_gps_evt_from_env();
     s->gate = getenv("MMCS_GPS_IRQGATE") != NULL;
     s->trace = getenv("MMCS_GPS_TRACE") != NULL;
+    e = getenv("MMCS_GPS_REASSERT");
+    if (e && *e) {
+        s->reassert_ms = (unsigned)strtoul(e, NULL, 0);
+    } else {
+        s->reassert_ms = MMCS_GPS_REASSERT_MS;
+    }
 
     fprintf(stderr, "MMCS: GPS armed -- block UART @0x%08x, RAM "
-            "0x%08x+0x%x, evt=%03x%s%s -- mmcs_gps_block HMP verb live\n",
+            "0x%08x+0x%x, evt=%03x reassert=%ums%s%s -- mmcs_gps_block HMP "
+            "verb live\n",
             MMCS_GPS_BASE, MMCS_GPS_RAM_BASE, MMCS_GPS_RAM_SIZE, s->evt,
-            s->gate ? " irq-gate" : "", s->trace ? " trace" : "");
+            s->reassert_ms, s->gate ? " irq-gate" : "", s->trace ? " trace" : "");
 }
 
 /* the transport seam's hex parser (optional single spaces between the
