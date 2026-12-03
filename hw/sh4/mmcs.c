@@ -8050,11 +8050,12 @@ static void mmcs_init(MachineState *machine)
     mmcs_ppsh_init();   /* L82/S378: the console responder */
 
     /* MMCS fork (GPS lane, 2026-12-03): MMCS_GPS=1 -- the GPS
-     * receiver's SCIF at 0xFFE4A000 (hw/sh4/mmcs-gps.c, ledger S256):
-     * a self-contained model with the mmcs_gps_frame HMP feeder. The
-     * vendor kernel hooks its ISR as id 91 -> EVT 0xD60 (nk.exe
-     * 0x9080c21c); MMCS_GPS_EVT overrides. Default off: the default
-     * boot never creates the device. */
+     * receiver's block UART at 0xFFE4A000 + block RAM 0xFFE4A400
+     * (hw/sh4/mmcs-gps.c, ledger S256/S260): a self-contained model
+     * with the mmcs_gps_block HMP feeder. The vendor kernel hooks its
+     * ISR as id 91 -> EVT 0xD60 (nk.exe 0x9080c21c); MMCS_GPS_EVT
+     * overrides. Default off: the default boot never creates the
+     * device. */
     if (mmcs_env_on("MMCS_GPS")) {
         mmcs_gps_init();
     }

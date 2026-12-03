@@ -1,75 +1,70 @@
 /*
- * MMCS fork qtest (GPS lane, 2026-12-03): the GPS receiver SCIF model
- * contract (hw/sh4/mmcs-gps.c) -- the channel at 0xFFE4A000 (ledger
- * S256), env MMCS_GPS=1.
+ * MMCS fork qtest (GPS lane, wave 2, 2026-12-03): the GPS receiver
+ * block-UART model contract (hw/sh4/mmcs-gps.c) -- register words at
+ * 0xFFE4A000, block RAM at 0xFFE4A400 (ledger S256/S260), env
+ * MMCS_GPS=1.
  *
- * The contract (lane report 2026-12-03-gps-scif-model.md):
- *   - power-on SCIF defaults: SCSMR 0, SCBRR 0xff, SCSCR 0, SCFSR 0x60
- *     (TEND|TDFE), SCFCR/SCFDR/SCSPTR/SCLSR/SCEFR 0
- *   - mmcs_gps_frame bytes reach SCFRDR in order; SCFSR.DR/RDF and
- *     SCFDR's RX count track the queue live; SCFCR.RTRG moves RDF;
- *     RDF/DR are live status (a W1C write-back does not lose data)
- *   - the receiver gate: bytes wait in the ring while SCSCR.RE is clear
- *   - the ring is bounded: overflow is dropped and reported, the
- *     surviving prefix is delivered intact, SCLSR.ORER latches
- *   - SCFTDR writes are accepted (TX sink); SCFCR.LOOP loops TX to RX
- *   - the named "rxi" GPIO follows data + SCSCR.RIE: asserted while
- *     data is pending and RIE is set, dropped when drained or RIE is
- *     cleared, asserted by an SCSCR write that enables RIE with data
- *     already pending
- *   - default off: without MMCS_GPS no mmcs-gps object or region
- *     exists and the HMP verb reports the unarmed state
+ * The contract (lane report 2026-12-03-gps-scif-model.md, wave 2):
+ *   - power-on: every word 0 except +0x0c = 1 (bits 0-1 == 01, the
+ *     GPSCreate wait); the RAM is zero; the regions mmcs-gps (0x30 B)
+ *     and mmcs-gps-ram (0x800 B) exist
+ *   - +04/+08/+00 control bits/+10..+2f are stored; bits 0-1 of +0x0c
+ *     are the device's (always 01) under any write; 8/16-bit accesses
+ *     split of the 32-bit words
+ *   - TX: +00 bit16 0->1 decodes the TX bank (u32 type | u8 0 | u8 xor |
+ *     u16 len | payload @+8), holds the line, and self-clears on the
+ *     virtual clock (nothing in software clears it)
+ *   - RX: mmcs_gps_block lands header + payload in the RX bank at
+ *     0xFFE4A400+0x400, sets +0x14 bit31 + the size flag (0x278 -> bit1,
+ *     0x240 -> bit2, 32 -> bit5, else none) and +0x0c bit16, raises irq
+ *   - the guest consumes by clearing +0x14 bit31 and +0x0c bit16
+ *     (GPSLib 0xc06cceb0 / 0xc06cd0c0); the line drops with bit31
+ *   - a block landing while +0x0c bit16 is still set is dropped and
+ *     reported; the bank keeps the unconsumed block
+ *   - long payloads stage through mmcs_gps_payload (0x278 = 632 B)
+ *   - the injected EVT: one per rising edge with MMCS_GPS_EVT, none with
+ *     0; MMCS_GPS_IRQGATE=1 requires +00 bit17
+ *   - default off: without MMCS_GPS no object or region exists and the
+ *     verbs report the unarmed state
  */
 #include "qemu/osdep.h"
 #include "libqtest-single.h"
 
-#define GPS     0xFFE4A000
-#define RING    4096
+#define GPS         0xFFE4A000
+#define RAM         0xFFE4A400
+#define BANK        0x400
 
-#define SCSMR   0x00
-#define SCBRR   0x04
-#define SCSCR   0x08
-#define SCFTDR  0x0c
-#define SCFSR   0x10
-#define SCFRDR  0x14
-#define SCFCR   0x18
-#define SCFDR   0x1c
-#define SCSPTR  0x20
-#define SCLSR   0x24
-#define SCEFR   0x28
+#define CTRL_TXGO   0x00010000
+#define CTRL_IEN    0x00020000
+#define STAT_READY  0x00000001
+#define STAT_RXV    0x00010000
+#define FLAG_LANDED 0x80000000
 
-#define SCR_RE  0x0010
-#define SCR_TE  0x0020
-#define SCR_RIE 0x0040
+#define ISR_ACK     0xfffdffff      /* nk.exe 0x9080c21c: clears +00 bit17 */
 
-#define FSR_DR  0x0001
-#define FSR_RDF 0x0002
-#define FSR_TDFE 0x0020
-#define FSR_TEND 0x0040
-
-#define FCR_LOOP  0x0001
-#define FCR_RFRST 0x0002
-#define FCR_RTRG8 (2u << 7)
-
-static uint16_t r16(uint64_t off)
+static uint32_t r32(uint64_t off)
 {
-    return qtest_readw(global_qtest, GPS + off);
+    return qtest_readl(global_qtest, GPS + off);
 }
 
-static void w16(uint64_t off, uint16_t v)
+static void w32(uint64_t off, uint32_t v)
 {
-    qtest_writew(global_qtest, GPS + off, v);
+    qtest_writel(global_qtest, GPS + off, v);
 }
 
-static uint8_t popb(void)
+static char *block(const char *type, const char *hex)
 {
-    return qtest_readb(global_qtest, GPS + SCFRDR);
+    return qtest_hmp(global_qtest, "mmcs_gps_block %s \"%s\"", type, hex);
 }
 
-/* the space-separated hex goes in as one quoted HMP string argument */
-static char *feed(const char *hex)
+static char *block_staged(const char *type)
 {
-    return qtest_hmp(global_qtest, "mmcs_gps_frame \"%s\"", hex);
+    return qtest_hmp(global_qtest, "mmcs_gps_block %s", type);
+}
+
+static char *payload(const char *hex)
+{
+    return qtest_hmp(global_qtest, "mmcs_gps_payload \"%s\"", hex);
 }
 
 static char *hex_of(const uint8_t *b, size_t n)
@@ -83,11 +78,38 @@ static char *hex_of(const uint8_t *b, size_t n)
     return g_string_free(s, false);
 }
 
-static void start_gps(const char *armed)
+static uint8_t xor_of(const uint8_t *b, size_t n)
+{
+    uint8_t x = 0;
+
+    while (n--) {
+        x ^= *b++;
+    }
+    return x;
+}
+
+/* the guest side of a consumed block (GPSLib 0xc06cceb0 / 0xc06cd378 /
+ * 0xc06cd0c0): ack +0x14 bit31, drop the size flag, release the bank */
+static void consume(void)
+{
+    w32(0x14, r32(0x14) & ~FLAG_LANDED);
+    w32(0x14, 0);
+    w32(0x0c, r32(0x0c) & ~STAT_RXV);
+    g_assert_cmpuint(r32(0x0c), ==, STAT_READY);
+    g_assert_false(get_irq(0));
+}
+
+static void start_gps(const char *armed, const char *evt, const char *gate,
+                      const char *extra)
 {
     g_setenv("MMCS_GPS", armed, true);
-    g_setenv("MMCS_GPS_EVT", "0", true);
-    qtest_start("-machine mmcs");
+    g_setenv("MMCS_GPS_EVT", evt, true);
+    if (gate) {
+        g_setenv("MMCS_GPS_IRQGATE", gate, true);
+    } else {
+        g_unsetenv("MMCS_GPS_IRQGATE");
+    }
+    qtest_start(extra);
 }
 
 /* the device's canonical QOM path, from the "info qom-tree" listing */
@@ -143,248 +165,341 @@ static gchar *gps_find_dev(void)
 
 static void test_reset_defaults(void)
 {
-    start_gps("1");
-    g_assert_cmpuint(r16(SCSMR), ==, 0);
-    g_assert_cmpuint(r16(SCBRR), ==, 0xff);
-    g_assert_cmpuint(r16(SCSCR), ==, 0);
-    g_assert_cmpuint(r16(SCFSR), ==, FSR_TDFE | FSR_TEND);
-    g_assert_cmpuint(r16(SCFCR), ==, 0);
-    g_assert_cmpuint(r16(SCFDR), ==, 0);
-    g_assert_cmpuint(r16(SCSPTR), ==, 0);
-    g_assert_cmpuint(r16(SCLSR), ==, 0);
-    g_assert_cmpuint(r16(SCEFR), ==, 0);
-    g_assert_cmpuint(popb(), ==, 0);
+    unsigned i;
 
-    /* armed: the device and its 0x30 window exist */
+    start_gps("1", "0", NULL, "-machine mmcs");
+    for (i = 0; i < 0x30; i += 4) {
+        g_assert_cmpuint(r32(i), ==, i == 0x0c ? STAT_READY : 0);
+    }
+    g_assert_cmpuint(qtest_readw(global_qtest, GPS + 0x0c), ==, STAT_READY);
+    g_assert_cmpuint(qtest_readb(global_qtest, GPS + 0x0c), ==, 1);
+    g_assert_cmpuint(qtest_readb(global_qtest, GPS + 0x0d), ==, 0);
+    for (i = 0; i < 0x800; i += 4) {
+        g_assert_cmpuint(qtest_readl(global_qtest, RAM + i), ==, 0);
+    }
+
+    /* armed: the device, its 0x30 register window and its 0x800 RAM */
     g_autofree gchar *path = gps_find_dev();
     g_autofree char *mtree = qtest_hmp(global_qtest, "info mtree");
     g_assert_nonnull(path);
     g_assert_nonnull(strstr(mtree, "mmcs-gps"));
+    g_assert_nonnull(strstr(mtree, "ffe4a000-00000000ffe4a02f"));
+    g_assert_nonnull(strstr(mtree, "mmcs-gps-ram"));
+    g_assert_nonnull(strstr(mtree, "ffe4a400-00000000ffe4abff"));
     qtest_end();
 }
 
-static void test_rx_order(void)
-{
-    static const uint8_t nmea[] = "$GPGGA,123519,4807.038,N,01131.000,E,1,08,"
-        "0.9,545.4,M,47.0,M,,*47\r\n";
-    unsigned n = sizeof(nmea) - 1;
-    unsigned i;
-
-    start_gps("1");
-    w16(SCSCR, SCR_RE);
-    g_autofree char *hex = hex_of(nmea, n);
-    g_autofree char *r = feed(hex);
-    g_assert_nonnull(strstr(r, "queued"));
-    g_assert_nonnull(strstr(r, "0 B dropped"));
-    /* 16 in the FIFO, the rest behind it in the ring */
-    g_assert_cmpuint(r16(SCFDR) & 0x1f, ==, 16);
-    g_assert_cmpuint(r16(SCFSR) & (FSR_DR | FSR_RDF), ==, FSR_DR | FSR_RDF);
-    for (i = 0; i < n; i++) {
-        g_assert_cmpuint(popb(), ==, nmea[i]);
-        g_assert_cmpuint(r16(SCFDR) & 0x1f, ==, MIN(n - i - 1, 16u));
-    }
-    g_assert_cmpuint(r16(SCFDR), ==, 0);
-    g_assert_cmpuint(r16(SCFSR) & (FSR_DR | FSR_RDF), ==, 0);
-    g_assert_cmpuint(popb(), ==, 0);
-    qtest_end();
-}
-
-static void test_status_tracks_queue(void)
-{
-    uint16_t fsr;
-
-    start_gps("1");
-    w16(SCSCR, SCR_RE);
-    feed("01 02 03");
-    g_assert_cmpuint(r16(SCFDR), ==, 3);
-    g_assert_cmpuint(r16(SCFSR) & 0x0f, ==, FSR_DR | FSR_RDF);
-    g_assert_cmpuint(popb(), ==, 0x01);
-    g_assert_cmpuint(r16(SCFDR), ==, 2);
-    g_assert_cmpuint(r16(SCFSR) & 0x0f, ==, FSR_DR | FSR_RDF);
-
-    /* RDF/DR are live: a write-back of the read value (the W1C ack)
-     * re-asserts while data remains and loses nothing */
-    fsr = r16(SCFSR);
-    w16(SCFSR, fsr);
-    g_assert_cmpuint(r16(SCFDR), ==, 2);
-    g_assert_cmpuint(r16(SCFSR) & 0x0f, ==, FSR_DR | FSR_RDF);
-
-    g_assert_cmpuint(popb(), ==, 0x02);
-    g_assert_cmpuint(popb(), ==, 0x03);
-    g_assert_cmpuint(r16(SCFDR), ==, 0);
-    g_assert_cmpuint(r16(SCFSR) & 0x0f, ==, 0);
-    g_assert_cmpuint(popb(), ==, 0);
-    qtest_end();
-}
-
-static void test_trigger_rtrg(void)
-{
-    start_gps("1");
-    w16(SCSCR, SCR_RE);
-    w16(SCFCR, FCR_RTRG8);
-    g_assert_cmpuint(r16(SCFCR), ==, FCR_RTRG8);
-
-    feed("01 02 03 04");
-    g_assert_cmpuint(r16(SCFDR), ==, 4);
-    g_assert_cmpuint(r16(SCFSR) & 0x0f, ==, FSR_DR);      /* below trigger */
-    feed("05 06 07 08");
-    g_assert_cmpuint(r16(SCFDR), ==, 8);
-    g_assert_cmpuint(r16(SCFSR) & 0x0f, ==, FSR_DR | FSR_RDF);
-
-    g_assert_cmpuint(popb(), ==, 0x01);
-    g_assert_cmpuint(r16(SCFDR), ==, 7);
-    g_assert_cmpuint(r16(SCFSR) & 0x0f, ==, FSR_DR);      /* fell below */
-    g_assert_cmpuint(popb(), ==, 0x02);
-    g_assert_cmpuint(popb(), ==, 0x03);
-    g_assert_cmpuint(popb(), ==, 0x04);
-    g_assert_cmpuint(popb(), ==, 0x05);
-    g_assert_cmpuint(popb(), ==, 0x06);
-    g_assert_cmpuint(popb(), ==, 0x07);
-    g_assert_cmpuint(popb(), ==, 0x08);
-    g_assert_cmpuint(r16(SCFSR) & 0x0f, ==, 0);
-
-    /* RFRST discards the FIFO; the self-clearing bit reads 0 */
-    feed("aa bb");
-    g_assert_cmpuint(r16(SCFDR), ==, 2);
-    w16(SCFCR, FCR_RTRG8 | FCR_RFRST);
-    g_assert_cmpuint(r16(SCFDR), ==, 0);
-    g_assert_cmpuint(r16(SCFCR), ==, FCR_RTRG8);
-    g_assert_cmpuint(popb(), ==, 0);
-    qtest_end();
-}
-
-static void test_rx_gated_by_re(void)
-{
-    start_gps("1");
-    feed("11 22");
-    g_assert_cmpuint(r16(SCFDR), ==, 0);
-    g_assert_cmpuint(r16(SCFSR) & 0x0f, ==, 0);
-    qtest_clock_step(global_qtest, 10000000);     /* 10 ms of pumping */
-    g_assert_cmpuint(r16(SCFDR), ==, 0);          /* still gated */
-    w16(SCSCR, SCR_RE);
-    g_assert_cmpuint(r16(SCFDR), ==, 2);
-    g_assert_cmpuint(r16(SCFSR) & 0x0f, ==, FSR_DR | FSR_RDF);
-    g_assert_cmpuint(popb(), ==, 0x11);
-    g_assert_cmpuint(popb(), ==, 0x22);
-    qtest_end();
-}
-
-static void test_overflow_bounded(void)
-{
-    /* 256 B per call: the monitor's 1024-byte argument buffer caps a
-     * space-separated hex frame at ~340 B */
-    uint8_t blk[256];
-    char *r = NULL;
-    int k, i;
-
-    start_gps("1");                    /* RE off: the ring is the bound */
-    for (k = 0; k < RING / sizeof(blk) + 1; k++) {
-        memset(blk, k, sizeof(blk));
-        g_autofree char *hex = hex_of(blk, sizeof(blk));
-        g_free(r);
-        r = feed(hex);
-    }
-    /* 16 x 256 fill the ring exactly; the 17th frame is dropped whole */
-    g_assert_nonnull(strstr(r, "0 B queued, 256 B dropped"));
-    g_assert_nonnull(strstr(r, "rcnt=4096"));
-    g_assert_cmpuint(r16(SCLSR), ==, 1);          /* ORER latched */
-
-    w16(SCSCR, SCR_RE);
-    for (i = 0; i < RING; i++) {
-        g_assert_cmpuint(popb(), ==, i / sizeof(blk));
-    }
-    g_assert_cmpuint(r16(SCFDR), ==, 0);
-    g_assert_cmpuint(popb(), ==, 0);
-    w16(SCLSR, 1);                                /* W1C */
-    g_assert_cmpuint(r16(SCLSR), ==, 0);
-    g_free(r);
-    qtest_end();
-}
-
-static void test_tx_sink(void)
+static void test_control_words(void)
 {
     uint32_t v;
 
-    start_gps("1");
-    w16(SCSMR, 0x0029);                           /* stored */
-    qtest_writeb(global_qtest, GPS + SCFTDR, 0x24);
-    qtest_writeb(global_qtest, GPS + SCFTDR, 0x47);
-    g_assert_cmpuint(r16(SCSMR), ==, 0x0029);
-    g_assert_cmpuint(qtest_readb(global_qtest, GPS + SCFTDR), ==, 0);
-    /* the reset value TEND|TDFE; W1C sticks while TE is clear */
-    g_assert_cmpuint(r16(SCFSR) & (FSR_TDFE | FSR_TEND), ==,
-                     FSR_TDFE | FSR_TEND);
-    w16(SCFSR, FSR_TDFE);
-    g_assert_cmpuint(r16(SCFSR) & (FSR_TDFE | FSR_TEND), ==, FSR_TEND);
+    start_gps("1", "0", NULL, "-machine mmcs");
+    w32(0x04, 0xa5a50000);                       /* GPSLib's magic */
+    g_assert_cmpuint(r32(0x04), ==, 0xa5a50000);
+    w32(0x08, 0x12340002);                       /* TX type = low 16 bits */
+    g_assert_cmpuint(r32(0x08), ==, 0x12340002);
+    w32(0x10, 0x5a5a);                           /* kernel-only word */
+    g_assert_cmpuint(r32(0x10), ==, 0x5a5a);
+    w32(0x10, r32(0x10) & ~2u);                  /* nk.exe 0x9080c244 */
+    g_assert_cmpuint(r32(0x10), ==, 0x5a58);
+    w32(0x2c, 0xdeadbeef);
+    g_assert_cmpuint(r32(0x2c), ==, 0xdeadbeef);
 
-    w16(SCSCR, SCR_TE | SCR_RE);
-    g_assert_cmpuint(r16(SCFSR) & (FSR_TDFE | FSR_TEND), ==,
-                     FSR_TDFE | FSR_TEND);
-    qtest_writeb(global_qtest, GPS + SCFTDR, 0x50);
-    g_assert_cmpuint(r16(SCFSR) & (FSR_TDFE | FSR_TEND), ==,
-                     FSR_TDFE | FSR_TEND);        /* TX sink: always empty */
-    g_assert_cmpuint(r16(SCFDR) & 0x1f00, ==, 0);
-    g_assert_cmpuint(r16(SCFDR) & 0x1f, ==, 0);   /* no loopback */
+    /* +00: bit17 (the kernel's) and bit26 (GPSLib 0xc06cd018) coexist */
+    w32(0x00, CTRL_IEN | (1u << 26));
+    g_assert_cmpuint(r32(0x00), ==, CTRL_IEN | (1u << 26));
+    v = r32(0x00);
+    w32(0x00, v & ISR_ACK);                      /* the channel ISR */
+    g_assert_cmpuint(r32(0x00), ==, 1u << 26);
+    w32(0x00, 0);
 
-    /* the kernel ISR's 32-bit RMW of +0 (nk.exe 0x9080c21c) is inert */
-    v = qtest_readl(global_qtest, GPS + SCSMR);
-    qtest_writel(global_qtest, GPS + SCSMR, v & 0xfffdffff);
-    g_assert_cmpuint(r16(SCSMR), ==, 0x0029);
+    /* +0x0c bits 0-1 are the device's: 01 under any write */
+    w32(0x0c, 0xfffffffc);
+    g_assert_cmpuint(r32(0x0c), ==, 0xfffffffd);
+    w32(0x0c, 0);
+    g_assert_cmpuint(r32(0x0c), ==, STAT_READY);
+
+    /* 8/16-bit accesses split of the words: a 16-bit write at +0x0e is
+     * GPSLib's 0xc06cd0c0 (bit16 := 1) in halfword form */
+    qtest_writew(global_qtest, GPS + 0x0e, 0x0001);
+    g_assert_cmpuint(r32(0x0c), ==, STAT_READY | STAT_RXV);
+    g_assert_cmpuint(qtest_readw(global_qtest, GPS + 0x0e), ==, 1);
+    qtest_writeb(global_qtest, GPS + 0x0e, 0);
+    g_assert_cmpuint(r32(0x0c), ==, STAT_READY);
     qtest_end();
 }
 
-static void test_tx_loopback(void)
+static void test_tx_block(void)
 {
-    start_gps("1");
-    w16(SCSCR, SCR_TE | SCR_RE);
-    w16(SCFCR, FCR_LOOP);
-    qtest_writeb(global_qtest, GPS + SCFTDR, 0x5a);
-    g_assert_cmpuint(r16(SCFDR), ==, 1);
-    g_assert_cmpuint(popb(), ==, 0x5a);
-    g_assert_cmpuint(r16(SCFDR), ==, 0);
-    qtest_end();
-}
+    static const uint8_t pl[8] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
+                                   0x70, 0x80 };
+    unsigned i;
 
-static void test_irq_follows_rie(void)
-{
-    start_gps("1");
+    start_gps("1", "0", NULL, "-machine mmcs");
     g_autofree gchar *path = gps_find_dev();
     g_assert_nonnull(path);
-    qtest_irq_intercept_out_named(global_qtest, path, "rxi");
+    qtest_irq_intercept_out_named(global_qtest, path, "irq");
+    g_assert_false(get_irq(0));
 
-    w16(SCSCR, SCR_RE);
-    feed("01 02 03 04");
-    g_assert_false(get_irq(0));                   /* RIE off: quiet */
-    w16(SCSCR, SCR_RE | SCR_RIE);
-    g_assert_true(get_irq(0));                    /* pending data + RIE */
-    popb();
-    popb();
-    popb();
-    popb();
-    g_assert_false(get_irq(0));                   /* drained */
-    feed("05 06");
+    /* uart_send_block (GPSLib 0xc06cd3ac): header, payload, then go */
+    qtest_writel(global_qtest, RAM, 2);
+    qtest_writew(global_qtest, RAM + 4, (uint16_t)xor_of(pl, sizeof(pl)) << 8);
+    qtest_writew(global_qtest, RAM + 6, sizeof(pl));
+    for (i = 0; i < sizeof(pl); i++) {
+        qtest_writeb(global_qtest, RAM + 8 + i, pl[i]);
+    }
+    w32(0x08, 2);
+    g_assert_false(get_irq(0));
+    w32(0x00, CTRL_TXGO);
+    g_assert_true(get_irq(0));                   /* busy: line held */
+    g_assert_cmpuint(r32(0x00) & CTRL_TXGO, ==, CTRL_TXGO);
+    g_assert_false(r32(0x0c) & STAT_RXV);        /* TX touches no RX state */
+    g_assert_cmpuint(qtest_readl(global_qtest, RAM), ==, 2);
+
+    /* the transmission completes: the busy bit self-clears */
+    qtest_clock_step(global_qtest, 100000);      /* 100 us */
+    g_assert_false(get_irq(0));
+    g_assert_cmpuint(r32(0x00), ==, 0);
+    g_assert_cmpuint(qtest_readl(global_qtest, RAM + 4) >> 16, ==,
+                     sizeof(pl));                /* the bank is untouched */
+
+    /* a write that leaves bit16 set is not a new go */
+    w32(0x00, CTRL_TXGO);
     g_assert_true(get_irq(0));
-    w16(SCSCR, SCR_RE);
-    g_assert_false(get_irq(0));                   /* RIE cleared */
-    feed("07");
-    g_assert_false(get_irq(0));                   /* data, RIE off */
-    w16(SCSCR, SCR_RE | SCR_RIE);
-    g_assert_true(get_irq(0));                    /* enable with data pending */
-    w16(SCFCR, FCR_RFRST);
-    g_assert_false(get_irq(0));                   /* FIFO reset drops it */
+    w32(0x00, CTRL_TXGO);
+    g_assert_true(get_irq(0));
+    qtest_clock_step(global_qtest, 100000);
+    g_assert_false(get_irq(0));
+
+    /* the kernel's ISR ack (+00 bit17 clear) while busy keeps the go */
+    w32(0x00, CTRL_TXGO | CTRL_IEN);
+    w32(0x00, r32(0x00) & ISR_ACK);
+    g_assert_cmpuint(r32(0x00), ==, CTRL_TXGO);
+    g_assert_true(get_irq(0));
+    qtest_clock_step(global_qtest, 100000);
+    g_assert_false(get_irq(0));
+    qtest_end();
+}
+
+static void test_rx_block(void)
+{
+    uint8_t pl[32];
+    unsigned i;
+
+    for (i = 0; i < sizeof(pl); i++) {
+        pl[i] = (uint8_t)(0x11 + 3 * i);
+    }
+    start_gps("1", "0", NULL, "-machine mmcs");
+    g_autofree gchar *path = gps_find_dev();
+    g_assert_nonnull(path);
+    qtest_irq_intercept_out_named(global_qtest, path, "irq");
+
+    g_autofree char *hex = hex_of(pl, sizeof(pl));
+    g_autofree char *r = block("7", hex);
+    g_assert_nonnull(strstr(r, "type=7 len=32 flag=0x20 -- landed"));
+    g_assert_nonnull(strstr(r, "dropped=0"));
+
+    /* +0x14 bit31 + the 32-byte flag; +0x0c bit16, still 01 in bits 0-1 */
+    g_assert_cmpuint(r32(0x14), ==, FLAG_LANDED | 0x20);
+    g_assert_cmpuint(r32(0x0c), ==, STAT_READY | STAT_RXV);
+    g_assert_true(get_irq(0));
+
+    /* the RX bank: u32 type | u8 0 | u8 xor | u16 len | payload */
+    g_assert_cmpuint(qtest_readl(global_qtest, RAM + BANK), ==, 7);
+    g_assert_cmpuint(qtest_readb(global_qtest, RAM + BANK + 4), ==, 0);
+    g_assert_cmpuint(qtest_readb(global_qtest, RAM + BANK + 5), ==,
+                     xor_of(pl, sizeof(pl)));
+    g_assert_cmpuint(qtest_readw(global_qtest, RAM + BANK + 6), ==,
+                     sizeof(pl));
+    for (i = 0; i < sizeof(pl); i++) {
+        g_assert_cmpuint(qtest_readb(global_qtest, RAM + BANK + 8 + i), ==,
+                         pl[i]);
+    }
+    g_assert_cmpuint(qtest_readl(global_qtest, RAM + BANK + 8 + sizeof(pl)),
+                     ==, 0);
+    g_assert_cmpuint(qtest_readl(global_qtest, RAM), ==, 0);   /* TX bank */
+    qtest_end();
+}
+
+static void test_rx_consume(void)
+{
+    static const uint8_t pl2[8] = { 0xde, 0xad, 0xbe, 0xef, 0x55, 0xaa,
+                                    0x00, 0xff };
+
+    start_gps("1", "0", NULL, "-machine mmcs");
+    g_autofree gchar *path = gps_find_dev();
+    qtest_irq_intercept_out_named(global_qtest, path, "irq");
+
+    g_autofree char *r = block("1", "01 02 03 04 05 06 07 08");
+    g_assert_nonnull(strstr(r, "landed"));
+    g_assert_true(get_irq(0));
+
+    /* the IST acks bit31: the line drops, the bank stays valid */
+    w32(0x14, r32(0x14) & ~FLAG_LANDED);
+    g_assert_false(get_irq(0));
+    g_assert_cmpuint(r32(0x14), ==, 0);
+    g_assert_cmpuint(r32(0x0c), ==, STAT_READY | STAT_RXV);
+    g_autofree char *d = block("2", "11 11 11 11");
+    g_assert_nonnull(strstr(d, "DROPPED (bank busy)"));
+
+    /* the receive releases the bank: the next block lands over it */
+    w32(0x0c, r32(0x0c) & ~STAT_RXV);
+    g_assert_cmpuint(r32(0x0c), ==, STAT_READY);
+    g_autofree char *hex2 = hex_of(pl2, sizeof(pl2));
+    g_autofree char *r2 = block("9", hex2);
+    g_assert_nonnull(strstr(r2, "type=9 len=8 flag=0 -- landed"));
+    g_assert_nonnull(strstr(r2, "landed=2 dropped=1"));
+    g_assert_cmpuint(r32(0x14), ==, FLAG_LANDED);      /* no size flag */
+    g_assert_cmpuint(qtest_readl(global_qtest, RAM + BANK), ==, 9);
+    g_assert_cmpuint(qtest_readw(global_qtest, RAM + BANK + 6), ==, 8);
+    g_assert_cmpuint(qtest_readl(global_qtest, RAM + BANK + 8), ==,
+                     0xefbeadde);                      /* LE */
+    g_assert_true(get_irq(0));
+    consume();
+    g_assert_cmpuint(r32(0x14), ==, 0);
+
+    /* lengths the hardware cannot carry are refused before the bank */
+    g_autofree char *bad = block("3", "01 02 03");
+    g_assert_nonnull(strstr(bad, "REFUSED"));
+    g_autofree char *none = block("3", "");
+    g_assert_nonnull(strstr(none, "no bytes"));
+    g_autofree char *badhex = block("3", "zz");
+    g_assert_nonnull(strstr(badhex, "bad hex"));
+    g_assert_false(get_irq(0));
+    qtest_end();
+}
+
+static void test_rx_size_flags(void)
+{
+    uint8_t pl[256];
+    unsigned i;
+
+    start_gps("1", "0", NULL, "-machine mmcs");
+    g_autofree gchar *path = gps_find_dev();
+    qtest_irq_intercept_out_named(global_qtest, path, "irq");
+
+    /* 0x240 = 576 B: staged in two calls (the monitor's 1024-byte
+     * argument buffer caps one space-separated hex call at ~340 B) */
+    for (i = 0; i < sizeof(pl); i++) {
+        pl[i] = (uint8_t)i;
+    }
+    g_autofree char *hex = hex_of(pl, sizeof(pl));
+    g_autofree char *p1 = payload(hex);
+    g_autofree char *p2 = payload(hex);
+    g_autofree char *p3 = payload(hex_of(pl, 64));
+    g_assert_nonnull(strstr(p1, "256 B staged (256 B total)"));
+    g_assert_nonnull(strstr(p2, "256 B staged (512 B total)"));
+    g_assert_nonnull(strstr(p3, "64 B staged (576 B total)"));
+    g_autofree char *r = block_staged("0x11");
+    g_assert_nonnull(strstr(r, "type=17 len=576 flag=0x4 -- landed"));
+    g_assert_cmpuint(r32(0x14), ==, FLAG_LANDED | 0x4);
+    g_assert_cmpuint(qtest_readl(global_qtest, RAM + BANK), ==, 17);
+    g_assert_cmpuint(qtest_readw(global_qtest, RAM + BANK + 6), ==, 0x240);
+    g_assert_cmpuint(qtest_readb(global_qtest, RAM + BANK + 5), ==, 0);
+    g_assert_cmpuint(qtest_readb(global_qtest, RAM + BANK + 8 + 0x23f), ==,
+                     0x3f);
+    consume();
+
+    /* the staging was consumed by the landing */
+    g_autofree char *empty = block_staged("0x11");
+    g_assert_nonnull(strstr(empty, "no bytes"));
+
+    /* 0x278 = 632 B: 256 + 256 + 120 -> bit1 */
+    g_autofree char *q1 = payload(hex);
+    g_autofree char *q2 = payload(hex);
+    g_autofree char *q3 = payload(hex_of(pl, 120));
+    g_assert_nonnull(strstr(q3, "120 B staged (632 B total)"));
+    g_autofree char *r2 = block_staged("0x22");
+    g_assert_nonnull(strstr(r2, "type=34 len=632 flag=0x2 -- landed"));
+    g_assert_cmpuint(r32(0x14), ==, FLAG_LANDED | 0x2);
+    g_assert_cmpuint(qtest_readw(global_qtest, RAM + BANK + 6), ==, 0x278);
+    g_assert_cmpuint(qtest_readb(global_qtest, RAM + BANK + 8 + 0x277), ==,
+                     0x77);
+    consume();
+
+    /* 32 B -> bit5, inline hex */
+    g_autofree char *r3 = block("5", hex_of(pl, 32));
+    g_assert_nonnull(strstr(r3, "type=5 len=32 flag=0x20 -- landed"));
+    g_assert_cmpuint(r32(0x14), ==, FLAG_LANDED | 0x20);
+    consume();
+
+    /* the staging bound: 0x3f8 = 1016 B accepted, then refused */
+    for (i = 0; i < 3; i++) {
+        g_autofree char *s = payload(hex);
+        g_assert_nonnull(strstr(s, "staged"));
+    }
+    g_autofree char *s4 = payload(hex_of(pl, 248));
+    g_autofree char *s5 = payload("01 02 03 04");
+    g_assert_nonnull(strstr(s5, "staging full (1016 B staged, 4 B refused)"));
+    g_autofree char *r4 = block_staged("6");
+    g_assert_nonnull(strstr(r4, "type=6 len=1016 flag=0 -- landed"));
+    g_assert_cmpuint(qtest_readw(global_qtest, RAM + BANK + 6), ==, 0x3f8);
+    consume();
+    qtest_end();
+}
+
+static void test_irq_inject(void)
+{
+    start_gps("1", "0xd60", NULL, "-machine mmcs -S");
+    g_autofree gchar *path = gps_find_dev();
+    qtest_irq_intercept_out_named(global_qtest, path, "irq");
+
+    /* one injected EVT per rising edge: each landing, the TX go. The
+     * paused machine never advances the TX timer, so the line stays up
+     * after the go (its self-clear is test_tx_block's). */
+    g_autofree char *r = block("1", "01 02 03 04");
+    g_assert_nonnull(strstr(r, "irq=1 inj=1"));
+    consume();
+    g_autofree char *r2 = block("1", "01 02 03 04");
+    g_assert_nonnull(strstr(r2, "irq=1 inj=2"));
+    consume();
+    w32(0x00, CTRL_TXGO);
+    g_assert_true(get_irq(0));
+    g_autofree char *r3 = block("1", "01 02 03 04");
+    g_assert_nonnull(strstr(r3, "irq=1 inj=3"));   /* the go's edge only */
+    w32(0x14, r32(0x14) & ~FLAG_LANDED);           /* line still TX-busy */
+    g_assert_true(get_irq(0));
+    w32(0x0c, r32(0x0c) & ~STAT_RXV);
+    g_autofree char *r4 = block("2", "05 06 07 08");
+    g_assert_nonnull(strstr(r4, "irq=1 inj=3"));
+    qtest_end();
+}
+
+static void test_irq_gate(void)
+{
+    start_gps("1", "0xd60", "1", "-machine mmcs -S");
+    g_autofree gchar *path = gps_find_dev();
+    qtest_irq_intercept_out_named(global_qtest, path, "irq");
+
+    /* +00 bit17 clear (GPSLib's GPSCreate leaves it so): no injection */
+    g_autofree char *r = block("1", "01 02 03 04");
+    g_assert_nonnull(strstr(r, "irq=1 inj=0"));
+    consume();
+    w32(0x00, CTRL_IEN);                          /* the kernel's enable */
+    g_autofree char *r2 = block("1", "01 02 03 04");
+    g_assert_nonnull(strstr(r2, "irq=1 inj=1"));
+    consume();
+    /* the channel ISR acks by clearing bit17: gated again */
+    w32(0x00, r32(0x00) & ISR_ACK);
+    g_autofree char *r3 = block("1", "01 02 03 04");
+    g_assert_nonnull(strstr(r3, "irq=1 inj=1"));
     qtest_end();
 }
 
 static void test_default_off(void)
 {
-    start_gps("0");
-    /* no object, no address-space region, verb reports unarmed */
+    start_gps("0", "0", NULL, "-machine mmcs");
+    /* no object, no address-space region, verbs report unarmed */
     g_autofree gchar *path = gps_find_dev();
     g_autofree char *mtree = qtest_hmp(global_qtest, "info mtree");
     g_assert_null(path);
     g_assert_null(strstr(mtree, "mmcs-gps"));
-    g_autofree char *r = feed("24 47");
+    g_assert_null(strstr(mtree, "ffe4a000"));
+    g_assert_null(strstr(mtree, "ffe4a400"));
+    g_autofree char *r = block("1", "24 47");
     g_assert_nonnull(strstr(r, "not armed"));
+    g_autofree char *p = payload("24 47");
+    g_assert_nonnull(strstr(p, "not armed"));
     qtest_end();
 }
 
@@ -392,14 +507,13 @@ int main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/mmcs/gps/reset-defaults", test_reset_defaults);
-    qtest_add_func("/mmcs/gps/rx-order", test_rx_order);
-    qtest_add_func("/mmcs/gps/status-tracks-queue", test_status_tracks_queue);
-    qtest_add_func("/mmcs/gps/trigger-rtrg", test_trigger_rtrg);
-    qtest_add_func("/mmcs/gps/rx-gated-by-re", test_rx_gated_by_re);
-    qtest_add_func("/mmcs/gps/overflow-bounded", test_overflow_bounded);
-    qtest_add_func("/mmcs/gps/tx-sink", test_tx_sink);
-    qtest_add_func("/mmcs/gps/tx-loopback", test_tx_loopback);
-    qtest_add_func("/mmcs/gps/irq-follows-rie", test_irq_follows_rie);
+    qtest_add_func("/mmcs/gps/control-words", test_control_words);
+    qtest_add_func("/mmcs/gps/tx-block", test_tx_block);
+    qtest_add_func("/mmcs/gps/rx-block", test_rx_block);
+    qtest_add_func("/mmcs/gps/rx-consume", test_rx_consume);
+    qtest_add_func("/mmcs/gps/rx-size-flags", test_rx_size_flags);
+    qtest_add_func("/mmcs/gps/irq-inject", test_irq_inject);
+    qtest_add_func("/mmcs/gps/irq-gate", test_irq_gate);
     qtest_add_func("/mmcs/gps/default-off", test_default_off);
     return g_test_run();
 }

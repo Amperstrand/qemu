@@ -1,43 +1,68 @@
 /*
- * MMCS fork (GPS lane, 2026-12-03): the GPS receiver's SCIF channel at
- * 0xFFE4A000 (ledger S256) -- a lane-local, self-contained model.
+ * MMCS fork (GPS lane, wave 2, 2026-12-03): the GPS receiver link at
+ * 0xFFE4A000 -- a JRC block-transfer UART, lane-local model.
  *
- * Why its own model and not hw/char/sh_serial.c: the stock SCIF never
- * sets SCFSR.DR on RX, never re-raises on an SCSCR write that enables
- * RIE with data already pending, has no SCEFR (+0x28) and answers an
- * 8-bit SCBRR read with an error. mmcs-input.c fixed the first two
- * live for SCIF1 (0xFFE41000); this file shares no code with either,
- * so the proven SCIF1 path stays byte-identical.
+ * Wave 1 (ef6f14a7ffa) modelled the channel as a SH-4A SCIF [I]. The
+ * objdump decode of GPSLib.dll (GPSLIB-R16.00.02, sha256 36f3eccf...)
+ * disproves that layout, so wave 2 replaces the byte FIFO with what the
+ * driver actually does. Grades: [V] objdump, [I] inferred, [U] unknown;
+ * the instruction cites live in the lane report (car-research,
+ * docs/lane-reports/2026-12-03-gps-scif-model.md, "RECONCILIATION
+ * (wave 2)").
  *
- * Register map [I] -- the SH-4A SCIF layout; GPSLib.dll maps
- * 0xFFE4A000 (24 B) + 0xFFE4A020 (12 B) [V, S256]:
- *   +00 SCSMR  +04 SCBRR  +08 SCSCR  +0C SCFTDR  +10 SCFSR  +14 SCFRDR
- *   +18 SCFCR  +1C SCFDR  +20 SCSPTR +24 SCLSR  +28 SCEFR
+ * Register words at 0xFFE4A000 (GPSLib maps 24 B + 12 B at +0x20; the
+ * kernel touches +0 and +0x10), all 32-bit accesses:
+ *   +00 [V] bit16 TX go/busy: GPSLib sets it after queueing a block
+ *          (0xc06cd038 <- 0xc06cd450) and refuses to send while it is
+ *          set (0xc06cd054 <- 0xc06cd3c4); nothing clears it in software,
+ *          so the device clears it when the transmission completes.
+ *          bit17: kernel-managed -- set by the OAL entry of this channel
+ *          (nk.exe 0x9080c244, modes 0 and 2), cleared by the channel ISR
+ *          (0x9080c21c, mask 0xFFFDFFFF) as its ack, cleared by GPSLib at
+ *          GPSCreate (0xc06ccf40). [I] interrupt enable; MMCS_GPS_IRQGATE=1
+ *          gates the injected event on it.
+ *          bit8 (0xc06ccf60), bits 0-3 (0xc06cd14c), bit26 (0xc06cd018),
+ *          bit28 (0xc06cd164): stored control, no modelled effect.
+ *   +04 [V] GPSLib writes 0xa5a50000 and rewrites it while waiting for
+ *          +0c bits 0-1 == 01 (0xc06927c6..0xc06927de). [U] semantics.
+ *   +08 [V] TX block type, low 16 bits (0xc06cd240, 0xc06cd27c).
+ *   +0c [V] bits 0-1 read 01 (the GPSCreate wait; [U] silicon meaning),
+ *          bit16 RX data-valid: set when a block lands, cleared by GPSLib
+ *          after the copy (0xc06cd0c0 <- 0xc06cd56e). Bits 2, 3, 4, 22,
+ *          23 are read by GPSLib (0xc06ccfd0 / 0xc06ccfb8 / 0xc06ccfa0 /
+ *          0xc06cd0a8 / 0xc06cd084) and read 0 here [U].
+ *   +10 kernel only: nk.exe 0x9080c244 mode 2 clears bit 1. Stored.
+ *   +14 [V] bit31: set when a block lands, the GPSLib IST clears it
+ *          (0xc06cceb0 <- 0xc069d06c). bit5: the IST reads it and calls
+ *          the 32-byte receive (0xc06cd378); bits 1 and 2 are cleared by
+ *          the 0x278- and 0x240-byte receives (0xc06cd2dc / 0xc06cd330).
+ *          [I] bits 1 / 2 / 5 = "a 0x278 / 0x240 / 32-byte block is
+ *          pending".
+ *   +18..+2f [U] stored.
  *
- * Interrupt [V] (nk.exe disasm; car-research lane report
- * 2026-12-03-gps-scif-model.md): the vendor kernel hooks this
- * channel's ISR (0x9080c21c) as HookInterrupt id 91 prio 5, i.e.
- * EVT 0x200 + 91*0x20 = 0xD60 (the S83 formula; dispatch slot 107 of
- * the table at 0x8867a000). The ISR returns the sysintr held in RAM
- * cell 0x88602b88, which the kernel init sets to 42 -- while GPSLib
- * defaults to SysIntr 29 (see the report's open items).
+ * Block RAM at 0xFFE4A400, 0x800 bytes [V]: one TX bank at +0x000 and one
+ * RX bank at +0x400 (0xc06cd4e2 / 0xc06cd504), each laid out as
+ * u32 LE type | u8 0 | u8 xor of the payload | u16 LE length | payload
+ * at +8 (length a multiple of 4). A block that lands while the RX bank is
+ * still valid (+0c bit16 set) is dropped and reported: there is no second
+ * bank to hold it.
  *
- * Modelled: a 16-byte RX FIFO fed from a bounded host-side ring (the
- * 1 ms virtual pump waits while the FIFO is full or SCSCR.RE is
- * clear), live RDF/DR + SCFDR count, SCFCR.RTRG trigger and RFRST,
- * SCFCR.LOOP loopback, SCLSR.ORER on ring overflow, TX as a sink
- * (stderr, rate-limited). Not modelled: TXI/TEI/ERI, RX error flags,
- * SCEFR (reads 0). The RXI line level is RIE && DR (any pending
- * byte); the RTRG/timeout split of silicon is not reproduced.
+ * Interrupt: HookInterrupt id 91 -> INTEVT 0xD60, handler nk.exe
+ * 0x9080c21c, which returns the sysintr the kernel init sets to 42 (the
+ * value GPS.dll passes to GPSCreate). Injected on every rising edge of
+ * the "irq" GPIO: a block landing (level held while +14 bit31 is set) and
+ * a TX completion (one shot). MMCS_GPS_EVT=0 disables injection.
  *
  * Env (default OFF -- the default boot never creates the device):
- *   MMCS_GPS=1          create the device
- *   MMCS_GPS_EVT=0xNNN  RXI stopgap: EVT injected on every RX IRQ edge
- *                       through the proven mmcs_inject_evt; default
- *                       0xd60, 0 = never inject
- *   MMCS_GPS_TRACE=1    log every MMIO access to stderr
+ *   MMCS_GPS=1            create the device
+ *   MMCS_GPS_EVT=0xNNN    injected EVT (default 0xd60, 0 = never inject)
+ *   MMCS_GPS_IRQGATE=1    inject only while +00 bit17 is set
+ *   MMCS_GPS_TRACE=1      log every MMIO access
  *
- * HMP: mmcs_gps_frame <hex-bytes>   queue RX bytes (the ux_drive seam)
+ * HMP:
+ *   mmcs_gps_payload <hex>        stage RX payload bytes (max 0x3f8)
+ *   mmcs_gps_block <type> [hex]   land an RX block (hex, else the staged
+ *                                 bytes) -- the transport seam
  */
 
 #include "qemu/osdep.h"
@@ -45,18 +70,29 @@
 #include "qemu/timer.h"
 #include "hw/irq.h"
 #include "hw/sysbus.h"
-#include "hw/qdev-core.h"
 #include "qapi/error.h"
 #include "qapi/qmp/qdict.h"
 #include "qemu/cutils.h"
 #include "monitor/hmp.h"
 #include "monitor/monitor.h"
 
-#define MMCS_GPS_BASE   0xFFE4A000
-#define MMCS_GPS_WIN    0x30
+#define MMCS_GPS_BASE        0xFFE4A000
+#define MMCS_GPS_WIN         0x30
+#define MMCS_GPS_RAM_BASE    0xFFE4A400
+#define MMCS_GPS_BANK        0x400
+#define MMCS_GPS_RAM_SIZE    (2 * MMCS_GPS_BANK)
+#define MMCS_GPS_HDR         8
+#define MMCS_GPS_PAYLOAD_MAX (MMCS_GPS_BANK - MMCS_GPS_HDR)
+#define MMCS_GPS_TX_USECS    50
 
-#define MMCS_GPS_FIFO   16
-#define MMCS_GPS_RING   4096
+/* +00 */
+#define CTRL_TXGO    0x00010000u
+#define CTRL_IEN     0x00020000u
+/* +0c */
+#define STAT_READY   0x00000001u
+#define STAT_RXV     0x00010000u
+/* +14 */
+#define FLAG_LANDED  0x80000000u
 
 /* the L13-proven EVT injector, implemented in mmcs.c */
 void mmcs_inject_evt(uint32_t evt);
@@ -64,269 +100,121 @@ void mmcs_inject_evt(uint32_t evt);
 #define TYPE_MMCS_GPS "mmcs-gps"
 OBJECT_DECLARE_SIMPLE_TYPE(MmcsGpsState, MMCS_GPS)
 
-/* SCSCR */
-#define SCR_CKS     0x0003
-#define SCR_RE      0x0010
-#define SCR_TE      0x0020
-#define SCR_RIE     0x0040
-#define SCR_TIE     0x0080
-/* SCFSR */
-#define FSR_DR      0x0001
-#define FSR_RDF     0x0002
-#define FSR_PER     0x0004
-#define FSR_FER     0x0008
-#define FSR_BRK     0x0010
-#define FSR_TDFE    0x0020
-#define FSR_TEND    0x0040
-#define FSR_ER      0x0080
-#define FSR_W1C     (FSR_DR | FSR_RDF | FSR_PER | FSR_FER | FSR_BRK | \
-                     FSR_TDFE | FSR_TEND | FSR_ER)
-/* SCFCR */
-#define FCR_LOOP    0x0001
-#define FCR_RFRST   0x0002
-#define FCR_TFRST   0x0004
-#define FCR_RTRG    0x0180
-/* SCLSR */
-#define LSR_ORER    0x0001
-
 struct MmcsGpsState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
-    qemu_irq rxi;
-    QEMUTimer *pump;
+    MemoryRegion ram;
+    qemu_irq irq;
+    QEMUTimer *txdone;
 
-    uint16_t scsmr;
-    uint8_t scbrr;
-    uint16_t scscr;
-    uint8_t scftdr;
-    uint16_t scfsr;
-    uint16_t scfcr;
-    uint16_t scsptr;
-    uint16_t sclsr;
-
-    uint8_t fifo[MMCS_GPS_FIFO];
-    unsigned fhead, fcnt;
-    uint8_t ring[MMCS_GPS_RING];
-    unsigned rhead, rtail, rcnt;
+    uint32_t reg[MMCS_GPS_WIN / 4];
+    uint8_t stage[MMCS_GPS_PAYLOAD_MAX];
+    unsigned staged;
 
     uint32_t evt;
+    bool gate;
     bool trace;
-    bool irq_level;
+    bool level;
 
-    unsigned long rx_queued, rx_dropped, rx_delivered;
-    unsigned long tx_bytes;
+    unsigned long tx_blocks, tx_bad, rx_landed, rx_dropped, injected;
 };
 
 static MmcsGpsState *mmcs_gps_dev;
 
-static uint16_t mmcs_gps_fsr(MmcsGpsState *s);
-
-static unsigned mmcs_gps_rtrg(MmcsGpsState *s)
+/* [I] +14 size flag per block length; 0 = no flag modelled */
+static uint32_t mmcs_gps_size_flag(unsigned len)
 {
-    switch ((s->scfcr & FCR_RTRG) >> 7) {
-    case 1:
-        return 4;
-    case 2:
-        return 8;
-    case 3:
-        return 14;
+    switch (len) {
+    case 0x278:
+        return 0x2u;
+    case 0x240:
+        return 0x4u;
+    case 32:
+        return 0x20u;
     default:
-        return 1;
+        return 0;
     }
 }
 
-static void mmcs_gps_update_irq(MmcsGpsState *s);
-
-static void mmcs_gps_pump(MmcsGpsState *s);
-
-static void mmcs_gps_pump_cb(void *opaque)
-{
-    mmcs_gps_pump(opaque);
-}
-
-/* push host bytes into the pending ring; returns the accepted count */
-static unsigned mmcs_gps_queue(MmcsGpsState *s, const uint8_t *buf, unsigned n)
-{
-    unsigned i, taken = 0;
-
-    for (i = 0; i < n; i++) {
-        if (s->rcnt >= MMCS_GPS_RING) {
-            break;
-        }
-        s->ring[s->rhead] = buf[i];
-        s->rhead = (s->rhead + 1) % MMCS_GPS_RING;
-        s->rcnt++;
-        taken++;
-    }
-    if (taken < n) {
-        s->rx_dropped += n - taken;
-        s->sclsr |= LSR_ORER;
-        if (s->rx_dropped <= 8 || (s->rx_dropped & 0x3ff) == 0) {
-            fprintf(stderr, "MMCS-GPS: RX ring full (%u B) -- %lu B dropped "
-                    "so far (SCLSR.ORER set)\n", s->rcnt, s->rx_dropped);
-        }
-    }
-    s->rx_queued += taken;
-    mmcs_gps_pump(s);
-    return taken;
-}
-
-/* ring -> FIFO while the receiver is enabled and the FIFO has room;
- * anything left waits for the 1 ms virtual pump */
-static void mmcs_gps_pump(MmcsGpsState *s)
-{
-    unsigned before = s->fcnt;
-
-    while (s->rcnt && s->fcnt < MMCS_GPS_FIFO && (s->scscr & SCR_RE)) {
-        s->fifo[(s->fhead + s->fcnt) % MMCS_GPS_FIFO] = s->ring[s->rtail];
-        s->rtail = (s->rtail + 1) % MMCS_GPS_RING;
-        s->rcnt--;
-        s->fcnt++;
-        s->rx_delivered++;
-    }
-    if (s->rcnt && !timer_pending(s->pump)) {
-        timer_mod(s->pump, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
-    }
-    if (s->fcnt != before) {
-        mmcs_gps_update_irq(s);
-    }
-}
-
-/* RXI line = RIE && DR (any pending byte); one injected EVT per
- * assertion -- the line itself is the named "rxi" GPIO */
 static void mmcs_gps_update_irq(MmcsGpsState *s)
 {
-    int level = (s->scscr & SCR_RIE) && s->fcnt != 0;
+    int level = !!(s->reg[0x14 / 4] & FLAG_LANDED) ||
+                !!(s->reg[0x00 / 4] & CTRL_TXGO);
 
-    if (level && !s->irq_level && s->evt) {
+    if (level && !s->level && s->evt &&
+        (!s->gate || (s->reg[0x00 / 4] & CTRL_IEN))) {
         mmcs_inject_evt(s->evt);
+        s->injected++;
     }
-    s->irq_level = level;
-    qemu_set_irq(s->rxi, level);
+    s->level = level;
+    qemu_set_irq(s->irq, level);
 }
 
-static uint16_t mmcs_gps_fdr(MmcsGpsState *s)
+static uint8_t *mmcs_gps_ram(MmcsGpsState *s)
 {
-    return s->fcnt & 0x1f;
+    return memory_region_get_ram_ptr(&s->ram);
 }
 
-static uint16_t mmcs_gps_fsr(MmcsGpsState *s)
+static uint8_t mmcs_gps_xor(const uint8_t *p, unsigned n)
 {
-    uint16_t r = s->scfsr & ~(FSR_DR | FSR_RDF);
+    uint8_t x = 0;
 
-    if (s->fcnt) {
-        r |= FSR_DR;
+    while (n--) {
+        x ^= *p++;
     }
-    if (s->fcnt >= mmcs_gps_rtrg(s)) {
-        r |= FSR_RDF;
-    }
-    if (s->scscr & SCR_TE) {
-        r |= FSR_TDFE | FSR_TEND;
-    }
-    return r;
+    return x;
 }
 
-static void mmcs_gps_scr_write(MmcsGpsState *s, uint16_t val)
+/* the guest set +00 bit16: decode the TX bank and let the transmission
+ * complete on the virtual clock */
+static void mmcs_gps_tx(MmcsGpsState *s)
 {
-    s->scscr = val;
-    if (val & SCR_TE) {
-        s->scfsr |= FSR_TDFE | FSR_TEND;
-    } else {
-        s->scfsr |= FSR_TEND;
+    const uint8_t *ram = mmcs_gps_ram(s);
+    uint32_t type = ldl_le_p(ram);
+    unsigned len = lduw_le_p(ram + 6);
+    bool ok = (len & 3) == 0 && len <= MMCS_GPS_PAYLOAD_MAX &&
+              mmcs_gps_xor(ram + MMCS_GPS_HDR, len) == ram[5];
+
+    s->tx_blocks++;
+    if (!ok) {
+        s->tx_bad++;
     }
-    mmcs_gps_pump(s);
+    if (s->tx_blocks <= 16 || (s->tx_blocks & 0xff) == 0) {
+        fprintf(stderr, "MMCS-GPS: TX block type=%u len=%u csum=%s "
+                "(%lu blocks, %lu bad so far)\n",
+                type, len, ok ? "ok" : "bad",
+                s->tx_blocks, s->tx_bad);
+    }
+    timer_mod(s->txdone, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              MMCS_GPS_TX_USECS * 1000);
+}
+
+static void mmcs_gps_txdone_cb(void *opaque)
+{
+    MmcsGpsState *s = opaque;
+
+    s->reg[0x00 / 4] &= ~CTRL_TXGO;
     mmcs_gps_update_irq(s);
-}
-
-static void mmcs_gps_fsr_write(MmcsGpsState *s, uint16_t val)
-{
-    uint16_t clr = val & FSR_W1C;
-
-    s->scfsr = mmcs_gps_fsr(s) & ~clr;
-    if ((clr & (FSR_RDF | FSR_DR)) && s->irq_level) {
-        /* the guest acked: RDF/DR re-assert live while data remains,
-         * which on silicon is a fresh RXI assertion */
-        s->irq_level = 0;
-    }
-    mmcs_gps_update_irq(s);
-}
-
-static void mmcs_gps_fcr_write(MmcsGpsState *s, uint16_t val)
-{
-    s->scfcr = val & ~(FCR_RFRST | FCR_TFRST);
-    if (val & FCR_RFRST) {
-        s->fhead = 0;
-        s->fcnt = 0;
-    }
-    mmcs_gps_pump(s);
-    mmcs_gps_update_irq(s);
-}
-
-static void mmcs_gps_tx(MmcsGpsState *s, uint8_t b)
-{
-    s->scftdr = b;
-    s->tx_bytes++;
-    if (s->tx_bytes <= 64) {
-        fprintf(stderr, "MMCS-GPS: TX %02x\n", b);
-        if (s->tx_bytes == 64) {
-            fprintf(stderr, "MMCS-GPS: TX logging rate-limited from "
-                    "here (1 line per 4096 B)\n");
-        }
-    } else if ((s->tx_bytes & 0xfff) == 0) {
-        fprintf(stderr, "MMCS-GPS: TX rate-limited: %lu B so far (last "
-                "%02x)\n", s->tx_bytes, b);
-    }
-    if (s->scfcr & FCR_LOOP) {
-        mmcs_gps_queue(s, &b, 1);
-    }
 }
 
 static uint64_t mmcs_gps_read(void *opaque, hwaddr offs, unsigned size)
 {
     MmcsGpsState *s = opaque;
-    uint16_t r = 0;
+    uint32_t r = 0;
 
-    switch (offs) {
-    case 0x00:
-        r = s->scsmr;
-        break;
-    case 0x04:
-        r = s->scbrr;
-        break;
-    case 0x08:
-        r = s->scscr;
-        break;
-    case 0x0c:                    /* SCFTDR: write-only */
-        break;
-    case 0x10:
-        r = mmcs_gps_fsr(s);
-        break;
-    case 0x14:                    /* SCFRDR: pop */
-        if (s->fcnt) {
-            r = s->fifo[s->fhead];
-            s->fhead = (s->fhead + 1) % MMCS_GPS_FIFO;
-            s->fcnt--;
-            mmcs_gps_pump(s);
-            mmcs_gps_update_irq(s);
+    if (offs < MMCS_GPS_WIN) {
+        /* narrow accesses arrive with their own size at their own
+         * address: align to the word, then take the addressed bytes */
+        hwaddr word = offs & ~3u;
+
+        r = s->reg[word >> 2];
+        if (word == 0x0c) {
+            r = (r & ~3u) | STAT_READY;
         }
-        break;
-    case 0x18:
-        r = s->scfcr;
-        break;
-    case 0x1c:
-        r = mmcs_gps_fdr(s);
-        break;
-    case 0x20:
-        r = s->scsptr;
-        break;
-    case 0x24:
-        r = s->sclsr;
-        break;
-    default:                      /* SCEFR + padding */
-        break;
+        r = (r >> ((offs & 3u) * 8)) & MAKE_64BIT_MASK(0, size * 8);
     }
     if (s->trace) {
-        fprintf(stderr, "MMCS-GPS: read  %02x:%d -> %04x\n",
+        fprintf(stderr, "MMCS-GPS: read  %02x:%d -> %08x\n",
                 (unsigned)offs, size, r);
     }
     return r;
@@ -336,42 +224,41 @@ static void mmcs_gps_write(void *opaque, hwaddr offs, uint64_t val,
                            unsigned size)
 {
     MmcsGpsState *s = opaque;
+    hwaddr word = offs & ~3u;
+    uint64_t mask = ~0ull;
+    uint32_t old;
 
-    val &= 0xffff;
-    if (s->trace) {
-        fprintf(stderr, "MMCS-GPS: write %02x:%d <- %04x\n",
-                (unsigned)offs, size, (unsigned)val);
+    if (offs >= MMCS_GPS_WIN) {
+        return;
     }
-    switch (offs) {
+    if (size < 4) {
+        mask = MAKE_64BIT_MASK(0, size * 8) << ((offs & 3u) * 8);
+        val <<= (offs & 3u) * 8;
+    }
+    old = s->reg[word >> 2];
+    if (word == 0x0c) {
+        old = (old & ~3u) | STAT_READY;
+    }
+    val = (old & ~mask) | (val & mask);
+    if (s->trace) {
+        fprintf(stderr, "MMCS-GPS: write %02x:%d <- %08x (word %08x)\n",
+                (unsigned)offs, size, (uint32_t)(val & mask), (uint32_t)val);
+    }
+    s->reg[word >> 2] = val;
+    switch (word) {
     case 0x00:
-        s->scsmr = val;
-        break;
-    case 0x04:
-        s->scbrr = val & 0xff;
-        break;
-    case 0x08:
-        mmcs_gps_scr_write(s, val);
-        break;
-    case 0x0c:
-        mmcs_gps_tx(s, val & 0xff);
-        break;
-    case 0x10:
-        mmcs_gps_fsr_write(s, val);
-        break;
-    case 0x18:
-        mmcs_gps_fcr_write(s, val);
-        break;
-    case 0x20:
-        s->scsptr = val;
-        break;
-    case 0x24:
-        if (val & LSR_ORER) {
-            s->sclsr &= ~LSR_ORER;
+        if ((val & CTRL_TXGO) && !(old & CTRL_TXGO)) {
+            mmcs_gps_tx(s);
         }
         break;
-    default:                      /* SCFRDR/SCEFDR/SCEFR + padding */
+    case 0x0c:
+        /* bits 0-1 are the device's, not the guest's */
+        s->reg[word >> 2] = (val & ~3u) | STAT_READY;
+        break;
+    default:
         break;
     }
+    mmcs_gps_update_irq(s);
 }
 
 static const MemoryRegionOps mmcs_gps_ops = {
@@ -380,7 +267,7 @@ static const MemoryRegionOps mmcs_gps_ops = {
     .endianness = DEVICE_NATIVE_ENDIAN,
     .impl = {
         .min_access_size = 1,
-        .max_access_size = 2,
+        .max_access_size = 4,
     },
 };
 
@@ -388,26 +275,15 @@ static void mmcs_gps_reset(DeviceState *dev)
 {
     MmcsGpsState *s = MMCS_GPS(dev);
 
-    s->scsmr = 0;
-    s->scbrr = 0xff;
-    s->scscr = 0;
-    s->scftdr = 0;
-    s->scfsr = FSR_TDFE | FSR_TEND;
-    s->scfcr = 0;
-    s->scsptr = 0;
-    s->sclsr = 0;
-    s->fhead = 0;
-    s->fcnt = 0;
-    /* the host ring and the counters survive a reset */
-    s->irq_level = 0;
-    qemu_set_irq(s->rxi, 0);
-}
-
-static void mmcs_gps_instance_init(Object *obj)
-{
-    MmcsGpsState *s = MMCS_GPS(obj);
-
-    qdev_init_gpio_out_named(DEVICE(s), &s->rxi, "rxi", 1);
+    memset(s->reg, 0, sizeof(s->reg));
+    s->reg[0x0c / 4] = STAT_READY;
+    s->level = false;
+    if (s->txdone) {
+        timer_del(s->txdone);
+    }
+    if (s->irq) {
+        qemu_set_irq(s->irq, 0);
+    }
 }
 
 static void mmcs_gps_realize(DeviceState *dev, Error **errp)
@@ -417,14 +293,18 @@ static void mmcs_gps_realize(DeviceState *dev, Error **errp)
     memory_region_init_io(&s->iomem, OBJECT(s), &mmcs_gps_ops, s,
                           TYPE_MMCS_GPS, MMCS_GPS_WIN);
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
-    s->pump = timer_new_ms(QEMU_CLOCK_VIRTUAL, mmcs_gps_pump_cb, s);
+    memory_region_init_ram(&s->ram, OBJECT(s), "mmcs-gps-ram",
+                           MMCS_GPS_RAM_SIZE, &error_fatal);
+    sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->ram);
+    qdev_init_gpio_out_named(DEVICE(s), &s->irq, "irq", 1);
+    s->txdone = timer_new_ns(QEMU_CLOCK_VIRTUAL, mmcs_gps_txdone_cb, s);
 }
 
 static void mmcs_gps_class_init(ObjectClass *oc, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
 
-    dc->desc = "MMCS GPS receiver SCIF (0xFFE4A000)";
+    dc->desc = "MMCS GPS receiver block UART (0xFFE4A000 + 0xFFE4A400)";
     dc->realize = mmcs_gps_realize;
     dc->reset = mmcs_gps_reset;
     /* created only by the MMCS machine's MMCS_GPS gate */
@@ -435,7 +315,6 @@ static const TypeInfo mmcs_gps_info = {
     .name = TYPE_MMCS_GPS,
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(MmcsGpsState),
-    .instance_init = mmcs_gps_instance_init,
     .class_init = mmcs_gps_class_init,
 };
 
@@ -470,34 +349,27 @@ void mmcs_gps_init(void)
     dev = qdev_new(TYPE_MMCS_GPS);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, MMCS_GPS_BASE);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, MMCS_GPS_RAM_BASE);
     s = MMCS_GPS(dev);
     mmcs_gps_dev = s;
     s->evt = mmcs_gps_evt_from_env();
+    s->gate = getenv("MMCS_GPS_IRQGATE") != NULL;
     s->trace = getenv("MMCS_GPS_TRACE") != NULL;
 
-    fprintf(stderr, "MMCS: GPS armed -- SCIF @0x%08x (16-B FIFO, %d-B RX "
-            "ring), evt=%03x%s -- mmcs_gps_frame HMP verb live\n",
-            MMCS_GPS_BASE, MMCS_GPS_RING, s->evt, s->trace ? " trace" : "");
+    fprintf(stderr, "MMCS: GPS armed -- block UART @0x%08x, RAM "
+            "0x%08x+0x%x, evt=%03x%s%s -- mmcs_gps_block HMP verb live\n",
+            MMCS_GPS_BASE, MMCS_GPS_RAM_BASE, MMCS_GPS_RAM_SIZE, s->evt,
+            s->gate ? " irq-gate" : "", s->trace ? " trace" : "");
 }
 
-/* the ux_drive.py seam: push raw GPS-receiver wire bytes into the RX
- * ring. One space-separated hex string per call (a whole NMEA sentence
- * or a binary reply). No validation: the guest's own parser is the
- * validator (the S160 law). Mirrors hmp_mmcs_frame on purpose -- the
- * parser is not factored out so this lane touches no shared code. */
-void hmp_mmcs_gps_frame(Monitor *mon, const QDict *qdict)
+/* the transport seam's hex parser (optional single spaces between the
+ * bytes). Mirrors hmp_mmcs_frame on purpose -- not factored out so this
+ * lane touches no shared code. Returns the byte count, -1 on bad hex. */
+static int mmcs_gps_hex(const char *hex, uint8_t *out, unsigned max)
 {
-    const char *hex = qdict_get_str(qdict, "hex");
-    MmcsGpsState *s = mmcs_gps_dev;
-    uint8_t f[512];
-    unsigned n = 0, taken;
+    unsigned n = 0;
 
-    if (!s) {
-        monitor_printf(mon, "mmcs_gps_frame: GPS SCIF not armed "
-                       "(boot with MMCS_GPS=1)\n");
-        return;
-    }
-    while (*hex && n < sizeof(f)) {
+    while (*hex && n < max) {
         unsigned b;
 
         while (*hex == ' ') {
@@ -507,19 +379,121 @@ void hmp_mmcs_gps_frame(Monitor *mon, const QDict *qdict)
             break;
         }
         if (sscanf(hex, "%2x", &b) != 1) {
-            monitor_printf(mon, "mmcs_gps_frame: bad hex at '%s'\n", hex);
-            return;
+            return -1;
         }
-        f[n++] = (uint8_t)b;
+        out[n++] = (uint8_t)b;
         hex += 2;
     }
-    if (n == 0) {
-        monitor_printf(mon, "mmcs_gps_frame: no bytes\n");
+    while (*hex == ' ') {
+        hex++;
+    }
+    return *hex ? -1 : (int)n;
+}
+
+/* land one RX block: header + payload into the RX bank, +14 bit31 and the
+ * size flag, +0c bit16, and the interrupt edge. A still-valid bank
+ * (+0c bit16 set -- the guest has not consumed it) makes the block drop. */
+static int mmcs_gps_land(MmcsGpsState *s, uint32_t type,
+                         const uint8_t *payload, unsigned len)
+{
+    uint8_t *bank;
+
+    if (len == 0 || (len & 3) || len > MMCS_GPS_PAYLOAD_MAX) {
+        return -2;
+    }
+    if (s->reg[0x0c / 4] & STAT_RXV) {
+        s->rx_dropped++;
+        if (s->rx_dropped <= 8 || (s->rx_dropped & 0x3ff) == 0) {
+            fprintf(stderr, "MMCS-GPS: RX bank busy -- block type=%u "
+                    "len=%u dropped (%lu dropped so far)\n",
+                    type, len, s->rx_dropped);
+        }
+        return -1;
+    }
+    bank = mmcs_gps_ram(s) + MMCS_GPS_BANK;
+    stl_le_p(bank, type);
+    bank[4] = 0;
+    bank[5] = mmcs_gps_xor(payload, len);
+    stw_le_p(bank + 6, len);
+    memcpy(bank + MMCS_GPS_HDR, payload, len);
+    s->reg[0x14 / 4] |= FLAG_LANDED | mmcs_gps_size_flag(len);
+    s->reg[0x0c / 4] |= STAT_RXV;
+    s->rx_landed++;
+    mmcs_gps_update_irq(s);
+    return 0;
+}
+
+void hmp_mmcs_gps_payload(Monitor *mon, const QDict *qdict)
+{
+    const char *hex = qdict_get_str(qdict, "hex");
+    MmcsGpsState *s = mmcs_gps_dev;
+    uint8_t buf[MMCS_GPS_PAYLOAD_MAX];
+    int n;
+
+    if (!s) {
+        monitor_printf(mon, "mmcs_gps_payload: GPS link not armed "
+                       "(boot with MMCS_GPS=1)\n");
         return;
     }
-    taken = mmcs_gps_queue(s, f, n);
-    monitor_printf(mon, "mmcs_gps_frame: %u B queued, %u B dropped "
-                   "(rcnt=%u fifo=%u fsr=%04x irq=%d)\n",
-                   taken, n - taken, s->rcnt, s->fcnt, mmcs_gps_fsr(s),
-                   s->irq_level);
+    n = mmcs_gps_hex(hex, buf, sizeof(buf));
+    if (n < 0) {
+        monitor_printf(mon, "mmcs_gps_payload: bad hex\n");
+        return;
+    }
+    if (s->staged + n > sizeof(s->stage)) {
+        monitor_printf(mon, "mmcs_gps_payload: staging full (%u B staged, "
+                       "%d B refused)\n", s->staged, n);
+        return;
+    }
+    memcpy(s->stage + s->staged, buf, n);
+    s->staged += n;
+    monitor_printf(mon, "mmcs_gps_payload: %d B staged (%u B total)\n",
+                   n, s->staged);
+}
+
+void hmp_mmcs_gps_block(Monitor *mon, const QDict *qdict)
+{
+    uint32_t type = (uint32_t)qdict_get_int(qdict, "type");
+    const char *hex = qdict_get_try_str(qdict, "hex");
+    MmcsGpsState *s = mmcs_gps_dev;
+    uint8_t buf[MMCS_GPS_PAYLOAD_MAX];
+    const uint8_t *payload;
+    unsigned len;
+    int rc;
+
+    if (!s) {
+        monitor_printf(mon, "mmcs_gps_block: GPS link not armed "
+                       "(boot with MMCS_GPS=1)\n");
+        return;
+    }
+    if (hex) {
+        rc = mmcs_gps_hex(hex, buf, sizeof(buf));
+        if (rc <= 0) {
+            monitor_printf(mon, "mmcs_gps_block: %s\n",
+                           rc < 0 ? "bad hex" : "no bytes");
+            return;
+        }
+        payload = buf;
+        len = rc;
+    } else {
+        if (s->staged == 0) {
+            monitor_printf(mon, "mmcs_gps_block: no bytes (nothing staged; "
+                           "mmcs_gps_payload first)\n");
+            return;
+        }
+        payload = s->stage;
+        len = s->staged;
+    }
+    rc = mmcs_gps_land(s, type, payload, len);
+    if (rc == 0 && hex == NULL) {
+        s->staged = 0;      /* the staged bytes now live in the bank */
+    }
+    monitor_printf(mon, "mmcs_gps_block: type=%u len=%u flag=%#x -- %s "
+                   "(status=%#010x flags=%#010x irq=%d inj=%lu "
+                   "landed=%lu dropped=%lu)\n",
+                   type, len, mmcs_gps_size_flag(len),
+                   rc == 0 ? "landed" : rc == -1 ? "DROPPED (bank busy)" :
+                   "REFUSED (length must be 4..0x3f8, a multiple of 4)",
+                   (s->reg[0x0c / 4] & ~3u) | STAT_READY, s->reg[0x14 / 4],
+                   s->level, s->injected, s->rx_landed, s->rx_dropped);
 }

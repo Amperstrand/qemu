@@ -12,8 +12,9 @@ void mmcs_sdhi_init(void);
 /* MMCS fork (input lane, 2026-11-19): the SCIF1 Micon injector
  * (hw/sh4/mmcs-input.c; env MMCS_INPUT, default off) */
 void mmcs_input_init(void);
-/* MMCS fork (GPS lane, 2026-12-03): the GPS receiver SCIF at
- * 0xFFE4A000 (hw/sh4/mmcs-gps.c; env MMCS_GPS, default off) */
+/* MMCS fork (GPS lane, 2026-12-03): the GPS receiver block UART at
+ * 0xFFE4A000 + block RAM 0xFFE4A400 (hw/sh4/mmcs-gps.c; env MMCS_GPS,
+ * default off) */
 void mmcs_gps_init(void);
 
 /* trace helper (MMCS fork; used by mmcs-chanflash.c too) */

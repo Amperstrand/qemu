@@ -852,20 +852,37 @@ SRST
 ERST
 
     {
-        .name       = "mmcs_gps_frame",
+        .name       = "mmcs_gps_payload",
         .args_type  = "hex:s",
         .params     = "hex-bytes",
-        .help       = "MMCS: queue raw GPS-receiver wire bytes (hex) into the SCIF @0xFFE4A000 RX ring",
-        .cmd        = hmp_mmcs_gps_frame,
+        .help       = "MMCS: stage GPS-receiver RX block payload bytes (hex), max 0x3f8, for the next mmcs_gps_block without hex",
+        .cmd        = hmp_mmcs_gps_payload,
+    },
+    {
+        .name       = "mmcs_gps_block",
+        .args_type  = "type:i,hex:s?",
+        .params     = "type [hex-bytes]",
+        .help       = "MMCS: land a GPS-receiver RX block into the RX bank @0xFFE4A400 (needs MMCS_GPS=1)",
+        .cmd        = hmp_mmcs_gps_block,
     },
 
 SRST
-``mmcs_gps_frame`` *hex-bytes*
-  Queue raw wire bytes into the GPS receiver SCIF (0xFFE4A000) RX
-  ring -- the GPS-lane transport seam (needs MMCS_GPS=1). The bytes
-  are a space-separated hex string passed as ONE quoted argument:
-  mmcs_gps_frame "24 47 50 47 47 41 2c" (the monitor's
-  1024-byte argument buffer caps one call at ~340 B with spaces).
+``mmcs_gps_payload`` *hex-bytes*
+  Stage payload bytes for the next ``mmcs_gps_block`` that is called
+  without *hex-bytes* (the GPS-lane transport seam; needs MMCS_GPS=1).
+  Up to 0x3f8 bytes in total, appended per call.
+ERST
+
+SRST
+``mmcs_gps_block`` *type* [*hex-bytes*]
+  Land one GPS-receiver RX block of *type* into the RX bank at
+  0xFFE4A400 (the GPS-lane transport seam; needs MMCS_GPS=1): the model
+  writes the header (type, xor of the payload, length) and the payload,
+  sets +0x14 bit31 + the size flag and +0x0c bit16, and raises the
+  channel interrupt (EVT 0xD60). The payload is the hex bytes (one
+  quoted argument, length a multiple of 4, max 0x3f8) or, when omitted,
+  the bytes staged by ``mmcs_gps_payload``. A block that arrives while
+  the guest has not consumed the previous one is dropped and reported.
 ERST
 
     {
