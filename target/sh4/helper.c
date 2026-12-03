@@ -234,6 +234,64 @@ static bool mmcs_plausible_code(uint32_t va)
         || (va >= 0x90800000 && va < 0x97000000);
 }
 
+/* MMCS fork (raise-site audit, 2026-12-03; the S255/S257 defect class):
+ * MMCS_RAISE_GUARD -- the raise-site resume-target guard. Every fork
+ * service in superh_cpu_do_interrupt that CONSUMES an exception at the
+ * raise site (cs->exception_index = -1 BEFORE the stock vector path)
+ * and "returns" the guest to a register owes that register a liveness
+ * proof. At a raise site env->spc/env->ssr are the PREVIOUS exception's
+ * values (S255: APIFIX resumed at spc and the guest re-issued one kcall
+ * 3,060,691 times in 16 s), and env->pr is a return site ONLY when the
+ * raise was reached through a jsr/bsr (S257: KAPIFIX resumed at pr == 0,
+ * the fetch at 0 re-raised the same service, and the guest's own
+ * exception path never ran -- the whole boot froze).
+ *
+ * mmcs_resume_bad() names the degenerate targets: 0 (never a return
+ * site; the only value that re-enters a raise-site service, since the
+ * KAPIFIX site-1 guard admits pc == 0), odd (never an instruction
+ * address: jsr/bsr set pr = site + 4), and -- ONLY for the services
+ * whose guard pins the caller to kernel code (kernel_code = true) --
+ * anything outside mmcs_plausible_code(). User-mode services take the
+ * 0/odd test only: a user caller's slot-0 EXE window is not in
+ * mmcs_plausible_code() and must not be declined.
+ *
+ * Default OFF (byte-identical default binary). With it on, a declining
+ * service leaves EVERY guest register and the guest memory untouched
+ * (the checks run before any synthesis) and falls through to the stock
+ * vector path, so the guest's own exception handler runs; one
+ * rate-limited stderr line per decline (MMCS-RAISEGUARD: <SVC> ...).
+ * MMCS_KAPIFIX_GUARD keeps its S257 contract (decline at pr == 0) and
+ * ALSO obeys MMCS_RAISE_GUARD. */
+static bool mmcs_raise_guard_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        on = getenv("MMCS_RAISE_GUARD") != NULL;
+    }
+    return on;
+}
+
+static bool mmcs_resume_bad(uint32_t target, bool kernel_code)
+{
+    if (target == 0 || (target & 1u)) {
+        return true;
+    }
+    return kernel_code && !mmcs_plausible_code(target);
+}
+
+static void mmcs_raise_guard_decline(const char *svc, CPUSH4State *env,
+                                     uint32_t target, int *np)
+{
+    if (*np < 16) {
+        fprintf(stderr, "MMCS-RAISEGUARD: %s DECLINE pc=%08x exp=%03x "
+                "pr=%08x target=%08x -> the stock guest path (%d)\n",
+                svc, env->pc, env_cpu(env)->exception_index, env->pr,
+                target, ++*np);
+    } else {
+        ++*np;
+    }
+}
+
 void mmcs_l86sr_repair(CPUSH4State *env);
 /* L82/S297: THE SPLIT REPAIR v2 — called from the debug_excp_handler at
  * the PRE-PARK VERIFY pc 0x9082ceac (the static12's redesign: the world's
@@ -1009,11 +1067,28 @@ void superh_cpu_do_interrupt(CPUState *cs)
         if (kapifix_guard < 0) {
             kapifix_guard = getenv("MMCS_KAPIFIX_GUARD") != NULL;
         }
-        if (!(kapifix_guard && env->pr == 0)) {
+        /* raise-site audit (2026-12-03): with MMCS_RAISE_GUARD the liveness
+         * proof widens from "pr != 0" to "pr is a possible return site"
+         * (0 / odd declined in every mode; outside mmcs_plausible_code()
+         * declined in KERNEL mode only -- the user caller's slot-0 EXE
+         * window is not in that predicate). The pc == 0x908083fc arm's pr
+         * is live by disasm (both callers jsr @r3 into the thunk, which
+         * has no jsr/sts.l pr before the faulting load); the pc == 0 arm
+         * admits ANY kernel-mode NULL fetch, where pr is live only when
+         * the NULL came through a jsr'd tail-jump -- the degenerate cases
+         * fall to the stock path. */
+        bool kapifix_bad = mmcs_raise_guard_on()
+                           && mmcs_resume_bad(env->pr,
+                                              !!(env->sr & (1u << SR_MD)));
+        if (!(kapifix_guard && env->pr == 0) && !kapifix_bad) {
             env->gregs[0] = 0;
             env->pc = env->pr;
             cs->exception_index = -1;
             return;
+        }
+        if (kapifix_bad) {
+            static int nrg;
+            mmcs_raise_guard_decline("KAPIFIX", env, env->pr, &nrg);
         }
     }
     /* MMCS fork (L28): MMCS_FSVT — the k.coredll api-set CELL rescue.
@@ -1080,8 +1155,24 @@ void superh_cpu_do_interrupt(CPUState *cs)
                  * illegal 0x180. */
                 tgt = mmcs_fsvt_p1() + 0xF00;
             }
-            env->gregs[3] = tgt;
-            hit = true;
+            /* raise-site audit (2026-12-03): with MMCS_FSVT unarmed (and
+             * REGVT not answering the offset) the fallback target is
+             * 0x00000F00 -- the all-stub page does not exist, so the
+             * `jmp @r3` we are about to re-execute fetches from 0xF00:
+             * a synthesized ITLB miss at a fabricated pc instead of the
+             * stock DTLB miss at this thunk. Not a loop (the next raise
+             * is outside this pc window), but a resume to a degenerate
+             * value: decline = leave r3 alone and fall through to the
+             * stock vector path (NEVER `return` here -- a return with the
+             * exception still pending re-enters this service forever).
+             * The default binary is unchanged (knob off). */
+            if (mmcs_raise_guard_on() && !mmcs_fsvt_p1()) {
+                static int nrg;
+                mmcs_raise_guard_decline("FSVT", env, tgt, &nrg);
+            } else {
+                env->gregs[3] = tgt;
+                hit = true;
+            }
         } else if (env->pc == 0xc0030b92) {
             /* RegisterAFSEx (jsr variant): the fault surfaces AT the
              * jsr (delay-slot reporting); re-drive the jsr itself with
@@ -1556,6 +1647,20 @@ void superh_cpu_do_interrupt(CPUState *cs)
         && env->pc < mmcs_regvt_stubs_p1() + 8 * 8) {
         /* env->pc at the trapa exception = the trapa insn address =
          * the 8-aligned stub base (verified live) */
+        /* raise-site audit (2026-12-03): the stub is `trapa #0x73; nop;
+         * nop` -- it has NO rts, so this hook's "pc := pr" IS the only
+         * return the stub has, and pr is unguarded. The stub is the
+         * method of a jsr'd k.coredll thunk (kernel XIP / P3 XIP), so
+         * under MMCS_RAISE_GUARD a pr that is 0, odd or outside
+         * mmcs_plausible_code() declines BEFORE any out-param write:
+         * the stock trapa path then runs (the guest's handler owns the
+         * stub's death). Never `return` on a decline -- the exception
+         * stays pending and this service would re-fire forever. */
+        if (mmcs_raise_guard_on() && mmcs_resume_bad(env->pr, true)) {
+            static int nrg;
+            mmcs_raise_guard_decline("REGVT", env, env->pr, &nrg);
+            goto regvt_stub_declined;
+        }
         uint32_t api = (env->pc - mmcs_regvt_stubs_p1()) >> 3;
         uint32_t r4 = env->gregs[4], r5 = env->gregs[5];
         uint32_t r6 = env->gregs[6], r7 = env->gregs[7];
@@ -1802,6 +1907,7 @@ void superh_cpu_do_interrupt(CPUState *cs)
         cs->exception_index = -1;
         return;
     }
+ regvt_stub_declined: ;
     /* KAPIFIX part 1b (L8, 2026-11-16): kernel-side garbage-dispatch
      * synthesis — the twin of the user-side MMCS_APIFIX 0xFFFFxxxx
      * class. With ILKFIX kernel-mode interlocked ops armed (L8), the
@@ -1849,19 +1955,36 @@ void superh_cpu_do_interrupt(CPUState *cs)
     if (env->mmcs_kapifix_active && cs->exception_index == 0x040
         && env->pc == 0x9080772c && env->tea == 0) {
         uint32_t w[7];
-        cpu_memory_rw_debug(cs, env->gregs[15] + 20, (void *)w, 28, 0);
-        env->pr = w[0];
-        env->gregs[13] = w[1];
-        env->gregs[12] = w[2];
-        env->gregs[11] = w[3];
-        env->gregs[10] = w[4];
-        env->gregs[9] = w[5];
-        env->gregs[8] = w[6];
-        env->gregs[15] += 20 + 28;
-        env->gregs[0] = 0;
-        env->pc = env->pr;
-        cs->exception_index = -1;
-        return;
+        int frd = cpu_memory_rw_debug(cs, env->gregs[15] + 20, (void *)w, 28, 0);
+        /* raise-site audit (2026-12-03): the resume target is the saved
+         * return address the prologue pushed (sts.l pr,@-r15 at
+         * 0x90807668 -- Verified by disasm: 0x9080772c lies past the
+         * 7-reg frame push and past the thunk's own jsr at 0x90807722,
+         * so env->pr itself is NOT the return site here; the stack cell
+         * is). The read's failure was unchecked (w[] then held host
+         * garbage) and the value unvalidated. Under MMCS_RAISE_GUARD a
+         * failed read, or a saved pr that is 0 / odd / outside
+         * mmcs_plausible_code() (the caller is the NK IRQ-init walker),
+         * declines BEFORE any register changes and falls through to the
+         * stock vector path. */
+        if (mmcs_raise_guard_on()
+            && (frd != 0 || mmcs_resume_bad(w[0], true))) {
+            static int nrg;
+            mmcs_raise_guard_decline("KAPIFIX3", env, w[0], &nrg);
+        } else {
+            env->pr = w[0];
+            env->gregs[13] = w[1];
+            env->gregs[12] = w[2];
+            env->gregs[11] = w[3];
+            env->gregs[10] = w[4];
+            env->gregs[9] = w[5];
+            env->gregs[8] = w[6];
+            env->gregs[15] += 20 + 28;
+            env->gregs[0] = 0;
+            env->pc = env->pr;
+            cs->exception_index = -1;
+            return;
+        }
     }
     /* MMCS fork: MMCS_RINGFIX — the uHAL exception ring write
      * (kernel FUN_9080755c @0x9080755c, called by the exception
@@ -1881,15 +2004,30 @@ void superh_cpu_do_interrupt(CPUState *cs)
      * `ring[12]-ring[8] < r6` blocks when nothing drains the ring. */
     if (env->mmcs_ringfix_active && cs->exception_index == 0x040
         && env->pc == 0x908075a2) {
-        uint32_t rv[2];
-        cpu_memory_rw_debug(cs, env->gregs[15], (void *)rv, 8, 0);
-        env->gregs[9] = rv[0];
-        env->gregs[8] = rv[1];
-        env->gregs[15] += 8;
-        env->gregs[0] = 1;              /* epilogue returns r8 -> 1 */
-        env->pc = env->pr;
-        cs->exception_index = -1;
-        return;
+        /* raise-site audit (2026-12-03): `pc := pr` with NO guard on pr.
+         * The L15 note above is this exact defect class one pc earlier
+         * (a jmp-style context with a stale/0 pr -> the manufactured
+         * pc=0 freeze). Verified by disasm: no jsr/bsr/sts.l pr/lds pr
+         * sits between the entry 0x9080755c and this fault, so pr here
+         * IS whatever the caller's call instruction left -- live only
+         * for a jsr/bsr caller (Unknown whether every context is one).
+         * Under MMCS_RAISE_GUARD a pr that is 0 / odd / outside
+         * mmcs_plausible_code() declines BEFORE the r8/r9 pop and falls
+         * through to the stock vector path. */
+        if (mmcs_raise_guard_on() && mmcs_resume_bad(env->pr, true)) {
+            static int nrg;
+            mmcs_raise_guard_decline("RINGFIX", env, env->pr, &nrg);
+        } else {
+            uint32_t rv[2];
+            cpu_memory_rw_debug(cs, env->gregs[15], (void *)rv, 8, 0);
+            env->gregs[9] = rv[0];
+            env->gregs[8] = rv[1];
+            env->gregs[15] += 8;
+            env->gregs[0] = 1;              /* epilogue returns r8 -> 1 */
+            env->pc = env->pr;
+            cs->exception_index = -1;
+            return;
+        }
     }
     /* MMCS fork (L61/S211): MMCS_L61EV — THE RING DATA-PAGE
      * STORE-DROP. The post-launch-loop world (the L60 exit): the uHAL
@@ -1972,6 +2110,24 @@ void superh_cpu_do_interrupt(CPUState *cs)
             mmcs_ilkfix_user_seen = true;
         } else if (!(mmcs_ilkfix_user_seen && kern_arms)) {
             /* fall through to normal kernel exception handling */
+            goto ilk_no_emu;
+        }
+        /* raise-site audit (2026-12-03): `pc := pr` with NO guard on pr.
+         * pr is a return site here only because the vendor wrappers
+         * reach the IL block through a call chain (the intrlock.src
+         * wrappers `jmp @r0` -> pr = the original caller's post-jsr
+         * site; the Decrement wrapper jsr's -> pr = its own tail). A
+         * pr of 0 resumed here re-enters KAPIFIX's pc == 0 arm in
+         * kernel mode -- the S257 loop by another door. Under
+         * MMCS_RAISE_GUARD a pr that is 0 / odd declines (both modes),
+         * and in the KERNEL arm also one outside mmcs_plausible_code()
+         * (the user arm takes 0/odd only: the user caller's slot-0 EXE
+         * window is not in that predicate) -- BEFORE the op is applied,
+         * so the decline performs no interlocked write and the stock
+         * vector path runs. */
+        if (mmcs_raise_guard_on() && mmcs_resume_bad(env->pr, kern)) {
+            static int nrg;
+            mmcs_raise_guard_decline("ILKFIX", env, env->pr, &nrg);
             goto ilk_no_emu;
         }
         uint32_t blk = env->pc & ~7u, old = 0;
@@ -2382,10 +2538,27 @@ fileview_done:;
          * kernel answers the same kcall once and resumes at pr. Return
          * to pr like MMCS_L69AP; SR is the thread's live SR here (the
          * trap was never taken), so it is left alone. */
-        env->gregs[0] = 0;              /* return value: success/NULL */
-        env->pc = env->pr;              /* the jsr's own return site */
-        cs->exception_index = -1;
-        return;
+        /* raise-site audit (2026-12-03): pr was STILL unguarded after the
+         * S255 fix (pr == 0 -> a manufactured NULL-call fetch at pc 0
+         * instead of the stock kcall path; not a loop here -- the next
+         * raise is outside the slot window -- but the L69AP twin range-
+         * checks its pr and this did not). pr is a return site because
+         * the kcall is `jsr @slot` (S255: the stock kernel resumes at
+         * pr); a jmp-style entry leaves a stale pr that no static test
+         * can tell from a live one (Unknown; named in the audit report).
+         * Under MMCS_RAISE_GUARD a pr that is 0 / odd declines BEFORE r0
+         * is written and the stock vector path runs. No
+         * mmcs_plausible_code() here: the caller may be user code in a
+         * slot-0 EXE window that predicate does not list. */
+        if (mmcs_raise_guard_on() && mmcs_resume_bad(env->pr, false)) {
+            static int nrg;
+            mmcs_raise_guard_decline("APIFIX", env, env->pr, &nrg);
+        } else {
+            env->gregs[0] = 0;              /* return value: success/NULL */
+            env->pc = env->pr;              /* the jsr's own return site */
+            cs->exception_index = -1;
+            return;
+        }
     }
     /* MMCS fork: REGFIX trapa hook — synthesize RegQueryValueExW success
      * for the boot-registry bootstrap (the fdf circular-read break). */
