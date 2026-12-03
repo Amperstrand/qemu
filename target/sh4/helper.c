@@ -997,10 +997,24 @@ void superh_cpu_do_interrupt(CPUState *cs)
     if (env->mmcs_kapifix_active
         && (cs->exception_index == 0x040 || cs->exception_index == 0x060)
         && (env->pc == 0x908083fc || env->pc == 0x00000000)) {
-        env->gregs[0] = 0;
-        env->pc = env->pr;
-        cs->exception_index = -1;
-        return;
+        /* S257 (2026-12-03): a "return" to pr == 0 is a resume back to
+         * pc 0 -- an emulator-internal infinite loop in which the guest's
+         * own exception path never runs (3 identical icount boots: the
+         * launched child -- SYS.dll start 0xc0763f24, process 0xff, the
+         * pristine ThreadStart frame -- frozen at pc 0 with pr 0; ten
+         * single-steps all report pc 0). MMCS_KAPIFIX_GUARD=1 makes the
+         * service decline there so the stock kernel path runs. Default off
+         * until the A/B lands. */
+        static int kapifix_guard = -1;
+        if (kapifix_guard < 0) {
+            kapifix_guard = getenv("MMCS_KAPIFIX_GUARD") != NULL;
+        }
+        if (!(kapifix_guard && env->pr == 0)) {
+            env->gregs[0] = 0;
+            env->pc = env->pr;
+            cs->exception_index = -1;
+            return;
+        }
     }
     /* MMCS fork (L28): MMCS_FSVT — the k.coredll api-set CELL rescue.
      * The kernel-side coredll loads api-set method-table bases from
