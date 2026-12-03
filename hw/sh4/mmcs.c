@@ -22,6 +22,7 @@
 #include "hw/sh4/sh.h"
 #include "hw/sh4/mmcs-ppsh.h"
 #include "hw/sh4/mmcs-2dg.h"
+#include "hw/sh4/mmcs-dtd.h"
 #include "hw/sh4/mmcs-regvt.h"
 #include "hw/sh4/mmcs-vintc.h"
 #include "hw/sh4/mmcs-pollsys.h"
@@ -8221,6 +8222,13 @@ static void mmcs_init(MachineState *machine)
          * only its MMIO window is claimed by the real engine). */
         if (mmcs_env_on("MMCS_2DG")) {
             mmcs_2dg_carve();
+        }
+        /* L82/S49 (the static46 contract): the DTD driver's remaining
+         * MMIO blocks — VI, the SRAM record (the w/h source!), the
+         * PIO banks, the misc read, the ADC — non-faulting so
+         * DTD_Init's mapping + register sweep run clean. */
+        if (mmcs_env_on("MMCS_DTD")) {
+            mmcs_dtd_carve();
         }
         {
             const char *ds = getenv("MMCS_DUMP");
