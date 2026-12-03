@@ -852,6 +852,23 @@ SRST
 ERST
 
     {
+        .name       = "mmcs_gps_frame",
+        .args_type  = "hex:s",
+        .params     = "hex-bytes",
+        .help       = "MMCS: queue raw GPS-receiver wire bytes (hex) into the SCIF @0xFFE4A000 RX ring",
+        .cmd        = hmp_mmcs_gps_frame,
+    },
+
+SRST
+``mmcs_gps_frame`` *hex-bytes*
+  Queue raw wire bytes into the GPS receiver SCIF (0xFFE4A000) RX
+  ring -- the GPS-lane transport seam (needs MMCS_GPS=1). The bytes
+  are a space-separated hex string passed as ONE quoted argument:
+  mmcs_gps_frame "24 47 50 47 47 41 2c" (the monitor's
+  1024-byte argument buffer caps one call at ~340 B with spaces).
+ERST
+
+    {
         .name       = "mmcs_input_info",
         .args_type  = "",
         .params     = "",
