@@ -62,7 +62,9 @@
  *   MMCS_GPS=1            create the device
  *   MMCS_GPS_EVT=0xNNN    injected EVT (default 0xd60, 0 = never inject)
  *   MMCS_GPS_IRQGATE=1    inject only while +00 bit17 is set
- *   MMCS_GPS_TRACE=1      log every MMIO access
+ *   MMCS_GPS_TRACE=1      log MMIO access: the first 512 lines in full,
+ *                         then one line in 64 (the budget and the
+ *                         suppressed count are in mmcs_gps_status)
  *   MMCS_GPS_REASSERT=<ms> level semantics: while the irq line is high
  *                         (a landed block not acked, a TX in flight) the
  *                         EVT is asserted again every <ms> of virtual time
@@ -72,6 +74,13 @@
  *   mmcs_gps_payload <hex>        stage RX payload bytes (max 0x3f8)
  *   mmcs_gps_block <type> [hex]   land an RX block (hex, else the staged
  *                                 bytes) -- the transport seam
+ *   mmcs_gps_status               registers, line, injection, RX / TX and
+ *                                 trace counters (no landing needed)
+ *   mmcs_gps_tx [list]            the last block the guest transmitted
+ *                                 (header + payload, hex), or one line per
+ *                                 kept block (the last 16) -- the
+ *                                 guest -> host direction, which stderr
+ *                                 only summarised before
  */
 
 #include "qemu/osdep.h"
@@ -94,6 +103,9 @@
 #define MMCS_GPS_PAYLOAD_MAX (MMCS_GPS_BANK - MMCS_GPS_HDR)
 #define MMCS_GPS_TX_USECS    50
 #define MMCS_GPS_REASSERT_MS 10
+#define MMCS_GPS_TRACE_MAX    512u    /* full-detail MMIO trace lines */
+#define MMCS_GPS_TRACE_EVERY  64u     /* ... then one line in this many */
+#define MMCS_GPS_TX_KEEP      16u     /* transmitted blocks kept for HMP */
 
 /* +00 */
 #define CTRL_TXGO    0x00010000u
@@ -109,6 +121,16 @@ void mmcs_inject_evt(uint32_t evt);
 
 #define TYPE_MMCS_GPS "mmcs-gps"
 OBJECT_DECLARE_SIMPLE_TYPE(MmcsGpsState, MMCS_GPS)
+
+/* what the guest transmitted: header + payload as the driver wrote them
+ * into the TX bank, kept for mmcs_gps_tx */
+typedef struct MmcsGpsTxLog {
+    uint8_t buf[MMCS_GPS_BANK];
+    uint16_t kept;
+    uint16_t len;
+    uint32_t type;
+    bool ok;
+} MmcsGpsTxLog;
 
 struct MmcsGpsState {
     SysBusDevice parent_obj;
@@ -129,6 +151,10 @@ struct MmcsGpsState {
     bool level;
 
     unsigned long tx_blocks, tx_bad, rx_landed, rx_dropped, injected;
+    MmcsGpsTxLog txlog[MMCS_GPS_TX_KEEP];
+
+    /* MMIO trace budget: every access is counted, only some are printed */
+    unsigned long mmio_seen, mmio_traced, mmio_suppressed;
 };
 
 static MmcsGpsState *mmcs_gps_dev;
@@ -210,6 +236,7 @@ static void mmcs_gps_tx(MmcsGpsState *s)
     const uint8_t *ram = mmcs_gps_ram(s);
     uint32_t type = ldl_le_p(ram);
     unsigned len = lduw_le_p(ram + 6);
+    MmcsGpsTxLog *log;
     bool ok = (len & 3) == 0 && len <= MMCS_GPS_PAYLOAD_MAX &&
               mmcs_gps_xor(ram + MMCS_GPS_HDR, len) == ram[5];
 
@@ -223,6 +250,12 @@ static void mmcs_gps_tx(MmcsGpsState *s)
                 type, len, ok ? "ok" : "bad",
                 s->tx_blocks, s->tx_bad);
     }
+    log = &s->txlog[(s->tx_blocks - 1) % MMCS_GPS_TX_KEEP];
+    log->kept = len <= MMCS_GPS_PAYLOAD_MAX ? MMCS_GPS_HDR + len : MMCS_GPS_HDR;
+    memcpy(log->buf, ram, log->kept);
+    log->type = type;
+    log->len = len;
+    log->ok = ok;
     timer_mod(s->txdone, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
               MMCS_GPS_TX_USECS * 1000);
 }
@@ -233,6 +266,32 @@ static void mmcs_gps_txdone_cb(void *opaque)
 
     s->reg[0x00 / 4] &= ~CTRL_TXGO;
     mmcs_gps_update_irq(s);
+}
+
+/* the MMIO trace, on a budget: a line the guest never acks is re-asserted
+ * for as long as it sits there (24,213 lines in 15 s of a live boot), so
+ * the detail is limited and the rest is counted for mmcs_gps_status */
+static void mmcs_gps_traced(MmcsGpsState *s, const char *fmt, ...)
+    G_GNUC_PRINTF(2, 3);
+
+static void mmcs_gps_traced(MmcsGpsState *s, const char *fmt, ...)
+{
+    va_list ap;
+
+    s->mmio_seen++;
+    if (!s->trace) {
+        return;
+    }
+    if (s->mmio_traced >= MMCS_GPS_TRACE_MAX &&
+        s->mmio_seen % MMCS_GPS_TRACE_EVERY != 0) {
+        s->mmio_suppressed++;
+        return;
+    }
+    va_start(ap, fmt);
+    fprintf(stderr, "MMCS-GPS: ");
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    s->mmio_traced++;
 }
 
 static uint64_t mmcs_gps_read(void *opaque, hwaddr offs, unsigned size)
@@ -251,10 +310,8 @@ static uint64_t mmcs_gps_read(void *opaque, hwaddr offs, unsigned size)
         }
         r = (r >> ((offs & 3u) * 8)) & MAKE_64BIT_MASK(0, size * 8);
     }
-    if (s->trace) {
-        fprintf(stderr, "MMCS-GPS: read  %02x:%d -> %08x\n",
-                (unsigned)offs, size, r);
-    }
+    mmcs_gps_traced(s, "read  %02x:%d -> %08x\n",
+                    (unsigned)offs, size, r);
     return r;
 }
 
@@ -278,10 +335,9 @@ static void mmcs_gps_write(void *opaque, hwaddr offs, uint64_t val,
         old = (old & ~3u) | STAT_READY;
     }
     val = (old & ~mask) | (val & mask);
-    if (s->trace) {
-        fprintf(stderr, "MMCS-GPS: write %02x:%d <- %08x (word %08x)\n",
-                (unsigned)offs, size, (uint32_t)(val & mask), (uint32_t)val);
-    }
+    mmcs_gps_traced(s, "write %02x:%d <- %08x (word %08x)\n",
+                    (unsigned)offs, size, (uint32_t)(val & mask),
+                    (uint32_t)val);
     s->reg[word >> 2] = val;
     switch (word) {
     case 0x00:
@@ -546,4 +602,72 @@ void hmp_mmcs_gps_block(Monitor *mon, const QDict *qdict)
                    "REFUSED (length must be 4..0x3f8, a multiple of 4)",
                    (s->reg[0x0c / 4] & ~3u) | STAT_READY, s->reg[0x14 / 4],
                    s->level, s->injected, s->rx_landed, s->rx_dropped);
+}
+
+/* the model's state without having to land a block to see a reply */
+void hmp_mmcs_gps_status(Monitor *mon, const QDict *qdict)
+{
+    MmcsGpsState *s = mmcs_gps_dev;
+
+    if (!s) {
+        monitor_printf(mon, "mmcs_gps_status: GPS link not armed "
+                       "(boot with MMCS_GPS=1)\n");
+        return;
+    }
+    monitor_printf(mon, "mmcs_gps_status: evt=%03x reassert=%ums irq-gate=%s "
+                   "trace=%s | irq=%d inj=%lu | +00=%08x +04=%08x +08=%08x "
+                   "+0c=%08x +14=%08x | staged=%u rx: landed=%lu dropped=%lu "
+                   "tx: blocks=%lu bad=%lu | mmio: seen=%lu traced=%lu "
+                   "suppressed=%lu\n",
+                   s->evt, s->reassert_ms, s->gate ? "on" : "off",
+                   s->trace ? "on" : "off", s->level, s->injected,
+                   s->reg[0x00 / 4], s->reg[0x04 / 4], s->reg[0x08 / 4],
+                   (s->reg[0x0c / 4] & ~3u) | STAT_READY, s->reg[0x14 / 4],
+                   s->staged, s->rx_landed, s->rx_dropped, s->tx_blocks,
+                   s->tx_bad, s->mmio_seen, s->mmio_traced,
+                   s->mmio_suppressed);
+}
+
+/* the guest -> host direction: what the driver put into the TX bank */
+void hmp_mmcs_gps_tx(Monitor *mon, const QDict *qdict)
+{
+    const char *which = qdict_get_try_str(qdict, "which");
+    MmcsGpsState *s = mmcs_gps_dev;
+    const MmcsGpsTxLog *b;
+    unsigned long first, i;
+
+    if (!s) {
+        monitor_printf(mon, "mmcs_gps_tx: GPS link not armed "
+                       "(boot with MMCS_GPS=1)\n");
+        return;
+    }
+    if (s->tx_blocks == 0) {
+        monitor_printf(mon, "mmcs_gps_tx: no block transmitted yet\n");
+        return;
+    }
+    first = s->tx_blocks > MMCS_GPS_TX_KEEP ? s->tx_blocks - MMCS_GPS_TX_KEEP : 0;
+    if (which && strcmp(which, "list") == 0) {
+        monitor_printf(mon, "mmcs_gps_tx: %lu block(s) transmitted, "
+                       "last %lu kept:\n", s->tx_blocks, s->tx_blocks - first);
+        for (i = first; i < s->tx_blocks; i++) {
+            b = &s->txlog[i % MMCS_GPS_TX_KEEP];
+            monitor_printf(mon, "  #%lu type=%u len=%u csum=%s (%u B kept)\n",
+                           i + 1, b->type, b->len, b->ok ? "ok" : "bad",
+                           b->kept);
+        }
+        return;
+    }
+    b = &s->txlog[(s->tx_blocks - 1) % MMCS_GPS_TX_KEEP];
+    monitor_printf(mon, "mmcs_gps_tx: #%lu type=%u len=%u csum=%s -- %u B "
+                   "kept (of %lu block(s))\n", s->tx_blocks, b->type, b->len,
+                   b->ok ? "ok" : "bad", b->kept, s->tx_blocks);
+    for (i = 0; i < b->kept; i += 32) {
+        unsigned long j;
+
+        monitor_printf(mon, "  %04lx:", i);
+        for (j = i; j < i + 32 && j < b->kept; j++) {
+            monitor_printf(mon, " %02x", b->buf[j]);
+        }
+        monitor_printf(mon, "\n");
+    }
 }

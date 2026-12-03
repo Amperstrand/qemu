@@ -865,6 +865,20 @@ ERST
         .help       = "MMCS: land a GPS-receiver RX block into the RX bank @0xFFE4A400 (needs MMCS_GPS=1)",
         .cmd        = hmp_mmcs_gps_block,
     },
+    {
+        .name       = "mmcs_gps_status",
+        .args_type  = "",
+        .params     = "",
+        .help       = "MMCS: show the GPS block-UART model's registers, interrupt line and RX/TX/trace counters (needs MMCS_GPS=1)",
+        .cmd        = hmp_mmcs_gps_status,
+    },
+    {
+        .name       = "mmcs_gps_tx",
+        .args_type  = "which:s?",
+        .params     = "[list]",
+        .help       = "MMCS: dump the last block the guest transmitted on the GPS link (hex), or 'list' one line per kept block (needs MMCS_GPS=1)",
+        .cmd        = hmp_mmcs_gps_tx,
+    },
 
 SRST
 ``mmcs_gps_payload`` *hex-bytes*
@@ -883,6 +897,20 @@ SRST
   quoted argument, length a multiple of 4, max 0x3f8) or, when omitted,
   the bytes staged by ``mmcs_gps_payload``. A block that arrives while
   the guest has not consumed the previous one is dropped and reported.
+ERST
+
+SRST
+``mmcs_gps_status``
+  Show the GPS block-UART model's control words, interrupt line,
+  injection, RX, TX and MMIO-trace counters (needs MMCS_GPS=1) -- the
+  state without having to land a block.
+ERST
+
+SRST
+``mmcs_gps_tx`` [list]
+  Dump the last block the guest transmitted on the GPS link (header and
+  payload, hex), or with ``list`` one line per kept block (the last 16).
+  Needs MMCS_GPS=1.
 ERST
 
     {

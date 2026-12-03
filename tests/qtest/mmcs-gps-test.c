@@ -88,6 +88,35 @@ static uint8_t xor_of(const uint8_t *b, size_t n)
     return x;
 }
 
+static char *status(void)
+{
+    return qtest_hmp(global_qtest, "mmcs_gps_status");
+}
+
+static char *txlog(bool list)
+{
+    return qtest_hmp(global_qtest, list ? "mmcs_gps_tx list" : "mmcs_gps_tx");
+}
+
+/* uart_send_block (GPSLib 0xc06cd3ac) through the MMIO window: header,
+ * payload, type, go. bad_csum writes the complement of the xor. */
+static void send_block(uint32_t type, const uint8_t *pl, size_t n,
+                       int bad_csum)
+{
+    uint8_t x = xor_of(pl, n);
+    unsigned i;
+
+    for (i = 0; i < n; i++) {
+        qtest_writeb(global_qtest, RAM + 8 + i, pl[i]);
+    }
+    qtest_writel(global_qtest, RAM, type);
+    qtest_writew(global_qtest, RAM + 4,
+                 (uint16_t)(bad_csum ? (x ^ 0xff) : x) << 8);
+    qtest_writew(global_qtest, RAM + 6, (uint16_t)n);
+    w32(0x08, type);
+    w32(0x00, CTRL_TXGO);
+}
+
 /* the guest side of a consumed block (GPSLib 0xc06cceb0 / 0xc06cd378 /
  * 0xc06cd0c0): ack +0x14 bit31, drop the size flag, release the bank */
 static void consume(void)
@@ -540,6 +569,104 @@ static void test_irq_gate(void)
     qtest_end();
 }
 
+static void test_status(void)
+{
+    start_gps("1", "0xd60", NULL, "-machine mmcs -S");
+
+    /* the reset state, with nothing staged or counted */
+    g_autofree char *r = status();
+    g_assert_nonnull(strstr(r, "evt=d60 reassert=10ms irq-gate=off trace=off"));
+    g_assert_nonnull(strstr(r, "irq=0 inj=0"));
+    g_assert_nonnull(strstr(r, "+00=00000000 +04=00000000 +08=00000000 "
+                              "+0c=00000001 +14=00000000"));
+    g_assert_nonnull(strstr(r, "staged=0 rx: landed=0 dropped=0 "
+                              "tx: blocks=0 bad=0"));
+    g_assert_nonnull(strstr(r, "mmio: seen=0 traced=0 suppressed=0"));
+    g_autofree char *t = txlog(false);
+    g_assert_nonnull(strstr(t, "no block transmitted yet"));
+
+    /* a landing and one access move the counters and the words */
+    g_autofree char *b = block("7", "00 01 02 03");
+    g_assert_nonnull(strstr(b, "landed"));
+    w32(0x04, 0xa5a50000);
+    g_autofree char *r2 = status();
+    g_assert_nonnull(strstr(r2, "irq=1 inj=1"));
+    g_assert_nonnull(strstr(r2, "+04=a5a50000"));
+    g_assert_nonnull(strstr(r2, "+0c=00010001 +14=80000000"));
+    g_assert_nonnull(strstr(r2, "rx: landed=1 dropped=0"));
+    g_assert_nonnull(strstr(r2, "mmio: seen=1 traced=0 suppressed=0"));
+    consume();
+    qtest_end();
+}
+
+static void test_tx_log(void)
+{
+    static const uint8_t pl[8] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
+                                   0x70, 0x80 };
+    unsigned i;
+
+    start_gps("1", "0", NULL, "-machine mmcs");
+    g_autofree char *none = txlog(false);
+    g_assert_nonnull(strstr(none, "no block transmitted yet"));
+
+    /* the block as the driver wrote it: header, then the payload */
+    send_block(2, pl, sizeof(pl), 0);
+    g_autofree char *d = txlog(false);
+    g_assert_nonnull(strstr(d, "#1 type=2 len=8 csum=ok -- 16 B kept "
+                              "(of 1 block(s))"));
+    g_autofree char *want = g_strdup_printf(
+        "  0000: 02 00 00 00 00 %02x 08 00 10 20 30 40 50 60 70 80",
+        xor_of(pl, sizeof(pl)));
+    g_assert_nonnull(strstr(d, want));
+
+    /* a wrong xor is logged as bad, its bytes intact */
+    qtest_clock_step(global_qtest, 100000);
+    send_block(3, pl, sizeof(pl), 1);
+    g_autofree char *d2 = txlog(false);
+    g_assert_nonnull(strstr(d2, "#2 type=3 len=8 csum=bad -- 16 B kept"));
+    g_autofree char *bad = g_strdup_printf(
+        "  0000: 03 00 00 00 00 %02x 08 00 10 20 30 40 50 60 70 80",
+        xor_of(pl, sizeof(pl)) ^ 0xff);
+    g_assert_nonnull(strstr(d2, bad));
+
+    /* the ring keeps the last 16: 20 blocks -> #5..#20 */
+    for (i = 0; i < 18; i++) {
+        qtest_clock_step(global_qtest, 100000);
+        send_block(2, pl, sizeof(pl), 0);
+    }
+    g_autofree char *l = txlog(true);
+    g_assert_nonnull(strstr(l, "20 block(s) transmitted, last 16 kept:"));
+    g_assert_nonnull(strstr(l, "  #5 type=2 len=8 csum=ok (16 B kept)"));
+    g_assert_nonnull(strstr(l, "  #20 type=2 len=8 csum=ok (16 B kept)"));
+    g_assert_null(strstr(l, "#4 "));
+    g_assert_null(strstr(l, "csum=bad"));          /* #2 fell out */
+    g_autofree char *st = status();
+    g_assert_nonnull(strstr(st, "tx: blocks=20 bad=1"));
+    qtest_end();
+}
+
+static void test_trace_limit(void)
+{
+    unsigned i;
+
+    g_setenv("MMCS_GPS", "1", true);
+    g_setenv("MMCS_GPS_EVT", "0", true);
+    g_unsetenv("MMCS_GPS_IRQGATE");
+    g_setenv("MMCS_GPS_TRACE", "1", true);
+    qtest_start("-machine mmcs -S");
+
+    /* 600 accesses: the first 512 in full, then one line in 64 (at 576) */
+    for (i = 0; i < 600; i++) {
+        w32(0x04, i);
+    }
+    g_autofree char *r = status();
+    g_assert_nonnull(strstr(r, "trace=on"));
+    g_assert_nonnull(strstr(r, "mmio: seen=600 traced=513 suppressed=87"));
+    g_assert_nonnull(strstr(r, "+04=00000257"));  /* the last value */
+    g_unsetenv("MMCS_GPS_TRACE");
+    qtest_end();
+}
+
 static void test_default_off(void)
 {
     start_gps("0", "0", NULL, "-machine mmcs");
@@ -554,6 +681,12 @@ static void test_default_off(void)
     g_assert_nonnull(strstr(r, "not armed"));
     g_autofree char *p = payload("24 47");
     g_assert_nonnull(strstr(p, "not armed"));
+    g_autofree char *st = status();
+    g_assert_nonnull(strstr(st, "not armed"));
+    g_autofree char *t = txlog(false);
+    g_assert_nonnull(strstr(t, "not armed"));
+    g_autofree char *tl = txlog(true);
+    g_assert_nonnull(strstr(tl, "not armed"));
     qtest_end();
 }
 
@@ -569,6 +702,9 @@ int main(int argc, char *argv[])
     qtest_add_func("/mmcs/gps/irq-inject", test_irq_inject);
     qtest_add_func("/mmcs/gps/irq-gate", test_irq_gate);
     qtest_add_func("/mmcs/gps/irq-reassert", test_irq_reassert);
+    qtest_add_func("/mmcs/gps/status", test_status);
+    qtest_add_func("/mmcs/gps/tx-log", test_tx_log);
+    qtest_add_func("/mmcs/gps/trace-limit", test_trace_limit);
     qtest_add_func("/mmcs/gps/default-off", test_default_off);
     return g_test_run();
 }
