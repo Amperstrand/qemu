@@ -109,6 +109,7 @@
 
 #include "qemu/osdep.h"
 #include "hw/sh4/sh7777.h"
+#include "cpu.h"
 #include "qemu/timer.h"
 #include "hw/irq.h"
 #include "hw/sysbus.h"
@@ -366,6 +367,16 @@ static void mmcs_gps_traced(MmcsGpsState *s, const char *fmt, ...)
     fprintf(stderr, "MMCS-GPS: ");
     vfprintf(stderr, fmt, ap);
     va_end(ap);
+    /* who touched the door (GPS lane, wave 8, 2026-12-04): the vCPU's pc
+     * (exact only at a TB start in this translator), its live return
+     * register and SR.  Its own line, without the "MMCS-GPS" tag, so the
+     * runners' line counts do not move.  A host-side access prints none. */
+    if (current_cpu) {
+        CPUSH4State *env = &SUPERH_CPU(current_cpu)->env;
+
+        fprintf(stderr, "        @pc=%08x pr=%08x sr=%08x\n",
+                env->pc, env->pr, (uint32_t)cpu_read_sr(env));
+    }
     s->mmio_traced++;
 }
 
