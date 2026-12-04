@@ -26,26 +26,46 @@
  *   +04 [V] GPSLib writes 0xa5a50000 and rewrites it while waiting for
  *          +0c bits 0-1 == 01 (0xc06927c6..0xc06927de). [U] semantics.
  *   +08 [V] TX block type, low 16 bits (0xc06cd240, 0xc06cd27c).
- *   +0c [V] bits 0-1 read 01 (the GPSCreate wait; [U] silicon meaning),
- *          bit16 RX data-valid: set when a block lands, cleared by GPSLib
- *          after the copy (0xc06cd0c0 <- 0xc06cd56e). Bits 2, 3, 4, 22,
- *          23 are read by GPSLib (0xc06ccfd0 / 0xc06ccfb8 / 0xc06ccfa0 /
- *          0xc06cd0a8 / 0xc06cd084) and read 0 here [U].
+ *   +0c [V] bits 0-1 read 01 (the GPSCreate wait; [U] silicon meaning).
+ *          [V] bit16 is the gate of every receive (0xc06cd0e0 = +0c &
+ *          0x10000 must be 1, 0xc06cd57c fails the copy) and the host
+ *          itself clears it with a whole-word read-modify-write at the end
+ *          of the copy (0xc06cd0c0(0), called at 0xc06cd56e) -- so it has
+ *          to read 1 again before the next receive: the model keeps it at 1
+ *          and ignores the bit in host writes. [I] The clear is still the
+ *          host's "copied out" signal: it releases the RX bank. Bits 2, 3,
+ *          4, 22, 23 are read by GPSLib (0xc06ccfd0 / 0xc06ccfb8 /
+ *          0xc06ccfa0 / 0xc06cd0a8 / 0xc06cd084) and read 0 here [U].
  *   +10 kernel only: nk.exe 0x9080c244 mode 2 clears bit 1. Stored.
- *   +14 [V] bit31: set when a block lands, the GPSLib IST clears it
- *          (0xc06cceb0 <- 0xc069d06c). bit5: the IST reads it and calls
- *          the 32-byte receive (0xc06cd378); bits 1 and 2 are cleared by
- *          the 0x278- and 0x240-byte receives (0xc06cd2dc / 0xc06cd330).
- *          [I] bits 1 / 2 / 5 = "a 0x278 / 0x240 / 32-byte block is
- *          pending".
- *   +18..+2f [U] stored.
+ *   +14 [V] bit31: set when a block lands, the GPSLib IST clears it first
+ *          (0xc06cceb0(0) <- 0xc069d06c). The per-type pending bit is set
+ *          with it and the receive WRAPPER clears it, each a whole-word
+ *          RMW: bit0 = 0x278 B (0xc06cd2dc, mov #-2 at 0xc06cd2f0 -- the
+ *          dispatcher 0xc069d730 routes bit0 to the RAW module 0xc06b8bac),
+ *          bit1 = 0x240 B (0xc06cd330, mov #-3 -> the CMD module), bit2 =
+ *          40 B (0xc06cd10c, mov #-5 -> the CMD module), bit5 = 32 B
+ *          (0xc06cd378, mov #-33, serviced inside the IST). The device
+ *          only raises these; it never clears them.
+ *   +18..+27 [U] stored.
+ *   +28 [V] the time base: GPSLib maps 0xFFE4A020/12 B and reads
+ *          [base+8] (0xc069ec14), spinning while bit 31 is set, divides by
+ *          818 (0xc069ec70) for the TX type-2 head word and its 1-s tick.
+ *          [I] modelled as a free-running counter with bit 31 clear, at
+ *          8180 Hz of virtual time (x / 818 = a 10 Hz tick); the rate is
+ *          [U] (JRC report 12.3 g). Writes are ignored. A stored zero
+ *          (the wave-2/3 model) freezes the library's time: every TX type-2
+ *          head word would carry 0.
+ *   +2c..+2f [U] stored.
  *
  * Block RAM at 0xFFE4A400, 0x800 bytes [V]: one TX bank at +0x000 and one
  * RX bank at +0x400 (0xc06cd4e2 / 0xc06cd504), each laid out as
  * u32 LE type | u8 0 | u8 xor of the payload | u16 LE length | payload
- * at +8 (length a multiple of 4). A block that lands while the RX bank is
- * still valid (+0c bit16 set) is dropped and reported: there is no second
- * bank to hold it.
+ * at +8 (length a multiple of 4). The RX bank is busy from a landing until
+ * the host has both cleared +0c bit16 (the end of the copy) and cleared the
+ * block's pending bit (the receive wrapper, after the copy): a block that
+ * lands while it is busy is dropped and reported -- there is no second
+ * bank to hold it, and a pending bit raised between the host's read and
+ * its store would be erased (JRC report 4.1 / 12.3 l).
  *
  * Interrupt: HookInterrupt id 91 -> INTEVT 0xD60, handler nk.exe
  * 0x9080c21c, which returns the sysintr the kernel init sets to 42 (the
@@ -117,8 +137,12 @@
 /* +0c */
 #define STAT_READY   0x00000001u
 #define STAT_RXV     0x00010000u
+#define STAT_DEV_MASK (3u | STAT_RXV)    /* the bits the host cannot write */
+#define STAT_DEV_VAL  (STAT_READY | STAT_RXV)
 /* +14 */
 #define FLAG_LANDED  0x80000000u
+/* +28 */
+#define TIMEBASE_HZ  8180u
 
 /* the L13-proven EVT injector, implemented in mmcs.c */
 void mmcs_inject_evt(uint32_t evt);
@@ -157,25 +181,72 @@ struct MmcsGpsState {
     unsigned long tx_blocks, tx_bad, rx_landed, rx_dropped, injected;
     MmcsGpsTxLog txlog[MMCS_GPS_TX_KEEP];
 
+    /* the RX bank's state: a block is held from its landing until the host
+     * has copied it out (its +0c bit16 clear) AND its receive wrapper has
+     * cleared the pending bit the landing raised */
+    bool rxv;
+    uint32_t rx_flag;
+
     /* MMIO trace budget: every access is counted, only some are printed */
     unsigned long mmio_seen, mmio_traced, mmio_suppressed;
 };
 
 static MmcsGpsState *mmcs_gps_dev;
 
-/* [I] +14 size flag per block length; 0 = no flag modelled */
+/* [V] +14 pending bit per block length = the bit the receive wrapper of
+ * that size clears (0xc06cd2dc / 0xc06cd330 / 0xc06cd10c / 0xc06cd378);
+ * 0 = no flag modelled */
 static uint32_t mmcs_gps_size_flag(unsigned len)
 {
     switch (len) {
     case 0x278:
-        return 0x2u;
+        return 0x1u;
     case 0x240:
+        return 0x2u;
+    case 40:
         return 0x4u;
     case 32:
         return 0x20u;
     default:
         return 0;
     }
+}
+
+/* the RX bank cannot take a block: the host has not finished with the
+ * last one */
+static bool mmcs_gps_bank_busy(MmcsGpsState *s)
+{
+    return s->rxv || (s->reg[0x14 / 4] & s->rx_flag) != 0;
+}
+
+/* why the RX bank is busy, for the drop report and mmcs_gps_status */
+static const char *mmcs_gps_bank_state(MmcsGpsState *s)
+{
+    if (s->rxv && (s->reg[0x14 / 4] & s->rx_flag) != 0) {
+        return "held, pending bit up";
+    }
+    if (s->rxv) {
+        return "held (the host has not cleared +0c bit16)";
+    }
+    if (s->reg[0x14 / 4] & s->rx_flag) {
+        return "pending bit up (the receive wrapper has not run)";
+    }
+    return "free";
+}
+
+/* [I] +28: a free-running counter, bit 31 clear, on the virtual clock */
+static uint32_t mmcs_gps_timebase(MmcsGpsState *s)
+{
+    uint64_t ticks = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                              TIMEBASE_HZ, 1000000000u);
+
+    return (uint32_t)(ticks & 0x7fffffffu);
+}
+
+/* what a read of +0c shows: bits 0-1 = 01, bit 16 = 1, the rest stored */
+static uint32_t mmcs_gps_stat(MmcsGpsState *s)
+{
+    return (s->reg[0x0c / 4] & ~STAT_DEV_MASK) | STAT_DEV_VAL;
 }
 
 static void mmcs_gps_assert(MmcsGpsState *s)
@@ -310,7 +381,9 @@ static uint64_t mmcs_gps_read(void *opaque, hwaddr offs, unsigned size)
 
         r = s->reg[word >> 2];
         if (word == 0x0c) {
-            r = (r & ~3u) | STAT_READY;
+            r = mmcs_gps_stat(s);
+        } else if (word == 0x28) {
+            r = mmcs_gps_timebase(s);
         }
         r = (r >> ((offs & 3u) * 8)) & MAKE_64BIT_MASK(0, size * 8);
     }
@@ -336,7 +409,7 @@ static void mmcs_gps_write(void *opaque, hwaddr offs, uint64_t val,
     }
     old = s->reg[word >> 2];
     if (word == 0x0c) {
-        old = (old & ~3u) | STAT_READY;
+        old = mmcs_gps_stat(s);
     }
     val = (old & ~mask) | (val & mask);
     mmcs_gps_traced(s, "write %02x:%d <- %08x (word %08x)\n",
@@ -350,8 +423,17 @@ static void mmcs_gps_write(void *opaque, hwaddr offs, uint64_t val,
         }
         break;
     case 0x0c:
-        /* bits 0-1 are the device's, not the guest's */
-        s->reg[word >> 2] = (val & ~3u) | STAT_READY;
+        /* bits 0-1 and bit 16 are the device's, not the guest's: bit 16
+         * reads 1 again before the next receive. The guest's clear is its
+         * "block copied out": it releases the RX bank. */
+        s->reg[word >> 2] = mmcs_gps_stat(s);
+        if (!(val & STAT_RXV)) {
+            s->rxv = false;
+        }
+        break;
+    case 0x28:
+        /* a counter: what the guest writes bounces back as the count */
+        s->reg[word >> 2] = mmcs_gps_timebase(s);
         break;
     default:
         break;
@@ -374,7 +456,9 @@ static void mmcs_gps_reset(DeviceState *dev)
     MmcsGpsState *s = MMCS_GPS(dev);
 
     memset(s->reg, 0, sizeof(s->reg));
-    s->reg[0x0c / 4] = STAT_READY;
+    s->reg[0x0c / 4] = STAT_DEV_VAL;
+    s->rxv = false;
+    s->rx_flag = 0;
     s->level = false;
     if (s->txdone) {
         timer_del(s->txdone);
@@ -501,8 +585,9 @@ static int mmcs_gps_hex(const char *hex, uint8_t *out, unsigned max)
 }
 
 /* land one RX block: header + payload into the RX bank, +14 bit31 and the
- * size flag, +0c bit16, and the interrupt edge. A still-valid bank
- * (+0c bit16 set -- the guest has not consumed it) makes the block drop. */
+ * size flag, and the interrupt edge. The bank must be free: the host has
+ * to have cleared +0c bit16 (its copy is done) AND the pending bit of the
+ * block before it (its receive wrapper ran) -- else the block drops. */
 static int mmcs_gps_land(MmcsGpsState *s, uint32_t type,
                          const uint8_t *payload, unsigned len)
 {
@@ -511,12 +596,12 @@ static int mmcs_gps_land(MmcsGpsState *s, uint32_t type,
     if (len == 0 || (len & 3) || len > MMCS_GPS_PAYLOAD_MAX) {
         return -2;
     }
-    if (s->reg[0x0c / 4] & STAT_RXV) {
+    if (mmcs_gps_bank_busy(s)) {
         s->rx_dropped++;
         if (s->rx_dropped <= 8 || (s->rx_dropped & 0x3ff) == 0) {
             fprintf(stderr, "MMCS-GPS: RX bank busy -- block type=%u "
-                    "len=%u dropped (%lu dropped so far)\n",
-                    type, len, s->rx_dropped);
+                    "len=%u dropped (%lu dropped so far; bank: %s)\n",
+                    type, len, s->rx_dropped, mmcs_gps_bank_state(s));
         }
         return -1;
     }
@@ -526,8 +611,9 @@ static int mmcs_gps_land(MmcsGpsState *s, uint32_t type,
     bank[5] = mmcs_gps_xor(payload, len);
     stw_le_p(bank + 6, len);
     memcpy(bank + MMCS_GPS_HDR, payload, len);
-    s->reg[0x14 / 4] |= FLAG_LANDED | mmcs_gps_size_flag(len);
-    s->reg[0x0c / 4] |= STAT_RXV;
+    s->rx_flag = mmcs_gps_size_flag(len);
+    s->reg[0x14 / 4] |= FLAG_LANDED | s->rx_flag;
+    s->rxv = true;
     s->rx_landed++;
     mmcs_gps_update_irq(s);
     return 0;
@@ -600,12 +686,13 @@ void hmp_mmcs_gps_block(Monitor *mon, const QDict *qdict)
     }
     monitor_printf(mon, "mmcs_gps_block: type=%u len=%u flag=%#x -- %s "
                    "(status=%#010x flags=%#010x irq=%d inj=%lu "
-                   "landed=%lu dropped=%lu)\n",
+                   "landed=%lu dropped=%lu bank=%s)\n",
                    type, len, mmcs_gps_size_flag(len),
                    rc == 0 ? "landed" : rc == -1 ? "DROPPED (bank busy)" :
                    "REFUSED (length must be 4..0x3f8, a multiple of 4)",
-                   (s->reg[0x0c / 4] & ~3u) | STAT_READY, s->reg[0x14 / 4],
-                   s->level, s->injected, s->rx_landed, s->rx_dropped);
+                   mmcs_gps_stat(s), s->reg[0x14 / 4],
+                   s->level, s->injected, s->rx_landed, s->rx_dropped,
+                   mmcs_gps_bank_state(s));
 }
 
 /* 32 bytes per line, offset in front -- the shape the qtests grep */
@@ -634,16 +721,16 @@ void hmp_mmcs_gps_status(Monitor *mon, const QDict *qdict)
     }
     monitor_printf(mon, "mmcs_gps_status: evt=%03x reassert=%ums irq-gate=%s "
                    "trace=%s | irq=%d inj=%lu | +00=%08x +04=%08x +08=%08x "
-                   "+0c=%08x +14=%08x | staged=%u rx: landed=%lu dropped=%lu "
-                   "tx: blocks=%lu bad=%lu | mmio: seen=%lu traced=%lu "
-                   "suppressed=%lu\n",
+                   "+0c=%08x +14=%08x +28=%08x | staged=%u rx: landed=%lu "
+                   "dropped=%lu tx: blocks=%lu bad=%lu | mmio: "
+                   "seen=%lu traced=%lu suppressed=%lu bank=%s\n",
                    s->evt, s->reassert_ms, s->gate ? "on" : "off",
                    s->trace ? "on" : "off", s->level, s->injected,
                    s->reg[0x00 / 4], s->reg[0x04 / 4], s->reg[0x08 / 4],
-                   (s->reg[0x0c / 4] & ~3u) | STAT_READY, s->reg[0x14 / 4],
+                   mmcs_gps_stat(s), s->reg[0x14 / 4], mmcs_gps_timebase(s),
                    s->staged, s->rx_landed, s->rx_dropped, s->tx_blocks,
                    s->tx_bad, s->mmio_seen, s->mmio_traced,
-                   s->mmio_suppressed);
+                   s->mmio_suppressed, mmcs_gps_bank_state(s));
 }
 
 /* the guest -> host direction: what the driver put into the TX bank */
@@ -706,7 +793,7 @@ void hmp_mmcs_gps_rx(Monitor *mon, const QDict *qdict)
     len = lduw_le_p(bank + 6);
     monitor_printf(mon, "mmcs_gps_rx: bank %s -- type=%u xor=%02x len=%u\n",
                    s->rx_landed == 0 ? "never written" :
-                   (s->reg[0x0c / 4] & STAT_RXV) ? "LANDED (not consumed)" :
+                   mmcs_gps_bank_busy(s) ? "LANDED (not consumed)" :
                    "free (last block consumed; its bytes are kept)",
                    ldl_le_p(bank), bank[5], len);
     if (len > MMCS_GPS_PAYLOAD_MAX || (len & 3) || len == 0) {
