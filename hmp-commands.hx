@@ -899,11 +899,13 @@ SRST
   Land one GPS-receiver RX block of *type* into the RX bank at
   0xFFE4A400 (the GPS-lane transport seam; needs MMCS_GPS=1): the model
   writes the header (type, xor of the payload, length) and the payload,
-  sets +0x14 bit31 + the size flag and +0x0c bit16, and raises the
-  channel interrupt (EVT 0xD60). The payload is the hex bytes (one
-  quoted argument, length a multiple of 4, max 0x3f8) or, when omitted,
-  the bytes staged by ``mmcs_gps_payload``. A block that arrives while
-  the guest has not consumed the previous one is dropped and reported.
+  sets +0x14 bit31 + the pending bit of its size (0x278 -> bit0, 0x240 ->
+  bit1, 40 -> bit2, 32 -> bit5), and raises the channel interrupt (EVT
+  0xD60). The payload is the hex bytes (one quoted argument, length a
+  multiple of 4, max 0x3f8) or, when omitted, the bytes staged by
+  ``mmcs_gps_payload``. The RX bank is busy until the guest has both
+  cleared +0x0c bit16 and the pending bit; a block that arrives before
+  is dropped and reported.
 ERST
 
 SRST
