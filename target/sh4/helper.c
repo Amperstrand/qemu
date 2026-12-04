@@ -262,11 +262,21 @@ static bool mmcs_plausible_code(uint32_t va)
  * rate-limited stderr line per decline (MMCS-RAISEGUARD: <SVC> ...).
  * MMCS_KAPIFIX_GUARD keeps its S257 contract (decline at pr == 0) and
  * ALSO obeys MMCS_RAISE_GUARD. */
+/* env-flag helper (2026-12-04, self-review F2): on when set to anything
+ * except "0" -- the repo convention (hw/sh4/mmcs.c mmcs_env_on, which is
+ * static there). The knobs added on 2026-12-03 were presence-based, so
+ * MMCS_X=0 switched them ON in the A/B's off-arm. */
+static bool mmcs_env_flag(const char *name)
+{
+    const char *v = getenv(name);
+    return v && *v && strcmp(v, "0") != 0;
+}
+
 static bool mmcs_raise_guard_on(void)
 {
     static int on = -1;
     if (on < 0) {
-        on = getenv("MMCS_RAISE_GUARD") != NULL;
+        on = mmcs_env_flag("MMCS_RAISE_GUARD");
     }
     return on;
 }
@@ -1065,7 +1075,7 @@ void superh_cpu_do_interrupt(CPUState *cs)
          * until the A/B lands. */
         static int kapifix_guard = -1;
         if (kapifix_guard < 0) {
-            kapifix_guard = getenv("MMCS_KAPIFIX_GUARD") != NULL;
+            kapifix_guard = mmcs_env_flag("MMCS_KAPIFIX_GUARD");
         }
         /* raise-site audit (2026-12-03): with MMCS_RAISE_GUARD the liveness
          * proof widens from "pr != 0" to "pr is a possible return site"
@@ -1165,8 +1175,13 @@ void superh_cpu_do_interrupt(CPUState *cs)
              * value: decline = leave r3 alone and fall through to the
              * stock vector path (NEVER `return` here -- a return with the
              * exception still pending re-enters this service forever).
-             * The default binary is unchanged (knob off). */
-            if (mmcs_raise_guard_on() && !mmcs_fsvt_p1()) {
+             * The default binary is unchanged (knob off).
+             * 2026-12-04 (self-review F1): the first version keyed this on
+             * "FSVT unarmed" -- but the assignment below is common to the
+             * fsint-table and REGVT resolutions too, so it also declined
+             * targets the code had already resolved to real code. The key
+             * is the target: 0xF00 is neither plausible code nor odd-free. */
+            if (mmcs_raise_guard_on() && mmcs_resume_bad(tgt, true)) {
                 static int nrg;
                 mmcs_raise_guard_decline("FSVT", env, tgt, &nrg);
             } else {
@@ -3069,17 +3084,23 @@ fileview_done:;
      * window from [0xFFFF8000, 4GB) to the WHOLE API slot range (odd
      * pc >= 0xFFFF0001 = every API set, not just the sets below 64).
      * DECODE (the MMCS_APIFIX-off A/B: gdb single-step + MMCS_SYSTRACE
-     * timeline): a KERNEL-mode call to a set-84 slot (k.coredll
-     * 0xc003d22e -> 0xffff5545 = set 84 method 94) below the old bound
+     * timeline): a KERNEL-mode call to a set-84 slot (devmgr.dll's
+     * driver-load path, pr 0xc01d7bf4 -> 0xffff5545 = set 84 method 94;
+     * an earlier version named 0xc003d22e here -- a STALE spc off the
+     * SYSCALL trace, self-review E1) below the old bound
      * raised illegal_instruction 0x180, was forwarded as
      * STATUS_ILLEGAL_INSTRUCTION (the 0xfffffdc7 raise) and killed the
      * thread -- 16 relaunches in 150 s. The vendor APICall decode is
      * mode-agnostic and already accepts these slots from USER mode (the
      * stock kernel answers RegOpenKeyExW at 0xffff55d3 once). Default
      * off: the preset opts in. */
-    static int kslot_lo = -1;
-    if (kslot_lo < 0) {
-        kslot_lo = getenv("MMCS_KSLOT_ALL") ? (int)0xFFFF0001 : (int)0xFFFF8000;
+    /* (self-review F3, 2026-12-04: "< 0" never cached -- both bounds are
+     * negative as int, so getenv ran on every exception and interrupt.)
+     * MMCS_KSLOT_ALL follows the convention: on unless "0". */
+    static int kslot_lo, kslot_lo_init;
+    if (!kslot_lo_init) {
+        kslot_lo_init = 1;
+        kslot_lo = mmcs_env_flag("MMCS_KSLOT_ALL") ? (int)0xFFFF0001 : (int)0xFFFF8000;
     }
     if (env->mmcs_kslot_active && do_exp
         && (cs->exception_index == 0x180 || cs->exception_index == 0x1a0)

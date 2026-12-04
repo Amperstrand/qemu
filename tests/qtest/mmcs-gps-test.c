@@ -848,6 +848,18 @@ static void test_default_off(void)
     qtest_end();
 }
 
+/* the payload verb's hex is strict: a LONE trailing digit is not a byte
+ * (self-review F5, 2026-12-04) */
+static void test_hex_is_strict(void)
+{
+    start_gps("1", "0", NULL, "-machine mmcs");
+    g_autofree char *bad = qtest_hmp(global_qtest, "mmcs_gps_payload \"05 02 0\"");
+    g_assert_nonnull(strstr(bad, "bad hex"));
+    g_autofree char *bad2 = qtest_hmp(global_qtest, "mmcs_gps_payload \"05 0g\"");
+    g_assert_nonnull(strstr(bad2, "bad hex"));
+    qtest_end();
+}
+
 int main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
@@ -856,6 +868,7 @@ int main(int argc, char *argv[])
     qtest_add_func("/mmcs/gps/tx-block", test_tx_block);
     qtest_add_func("/mmcs/gps/rx-block", test_rx_block);
     qtest_add_func("/mmcs/gps/rx-consume", test_rx_consume);
+    qtest_add_func("/mmcs/gps/hex-is-strict", test_hex_is_strict);
     qtest_add_func("/mmcs/gps/rx-size-flags", test_rx_size_flags);
     qtest_add_func("/mmcs/gps/irq-inject", test_irq_inject);
     qtest_add_func("/mmcs/gps/irq-gate", test_irq_gate);

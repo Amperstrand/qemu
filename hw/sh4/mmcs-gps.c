@@ -475,12 +475,27 @@ void mmcs_gps_init(void)
 /* the transport seam's hex parser (optional single spaces between the
  * bytes). Mirrors hmp_mmcs_frame on purpose -- not factored out so this
  * lane touches no shared code. Returns the byte count, -1 on bad hex. */
+/* one hex nibble, -1 if not one (self-review F5, 2026-12-04: sscanf("%2x")
+ * accepts a LONE trailing digit and the parser then skipped past the NUL) */
+static int mmcs_hex_nibble(int c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
 static int mmcs_gps_hex(const char *hex, uint8_t *out, unsigned max)
 {
     unsigned n = 0;
 
     while (*hex && n < max) {
-        unsigned b;
 
         while (*hex == ' ') {
             hex++;
@@ -488,11 +503,16 @@ static int mmcs_gps_hex(const char *hex, uint8_t *out, unsigned max)
         if (!*hex) {
             break;
         }
-        if (sscanf(hex, "%2x", &b) != 1) {
-            return -1;
+        {
+            int hi = mmcs_hex_nibble((unsigned char)hex[0]);
+            int lo = hi < 0 ? -1 : mmcs_hex_nibble((unsigned char)hex[1]);
+
+            if (lo < 0) {
+                return -1;
+            }
+            out[n++] = (uint8_t)((hi << 4) | lo);
+            hex += 2;
         }
-        out[n++] = (uint8_t)b;
-        hex += 2;
     }
     while (*hex == ' ') {
         hex++;

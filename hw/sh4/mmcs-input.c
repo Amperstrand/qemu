@@ -830,6 +830,22 @@ void mmcs_in_vehicle_init(void)
  * string per call (a whole wire frame, or a control byte such as ENQ 05).
  * No validation of the frame beyond the length: the guest's own parser is
  * the validator (the S160 law). */
+/* one hex nibble, -1 if not one (self-review F5, 2026-12-04: sscanf("%2x")
+ * accepts a LONE trailing digit and the parser then skipped past the NUL) */
+static int mmcs_hex_nibble(int c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
 void hmp_mmcs_frame(Monitor *mon, const QDict *qdict)
 {
     const char *hex = qdict_get_str(qdict, "hex");
@@ -840,18 +856,22 @@ void hmp_mmcs_frame(Monitor *mon, const QDict *qdict)
         return;
     }
     while (*hex && n < (int)sizeof(f)) {
-        unsigned b;
         while (*hex == ' ') {
             hex++;
         }
         if (!*hex) {
             break;
         }
-        if (sscanf(hex, "%2x", &b) != 1) {
-            monitor_printf(mon, "mmcs_frame: bad hex at '%s'\n", hex);
-            return;
+        {
+            int hi = mmcs_hex_nibble((unsigned char)hex[0]);
+            int lo = hi < 0 ? -1 : mmcs_hex_nibble((unsigned char)hex[1]);
+
+            if (lo < 0) {     /* a lone trailing digit is not a byte (F5) */
+                monitor_printf(mon, "mmcs_frame: bad hex at '%s'\n", hex);
+                return;
+            }
+            f[n++] = (uint8_t)((hi << 4) | lo);
         }
-        f[n++] = (uint8_t)b;
         hex += 2;
     }
     if (n == 0) {

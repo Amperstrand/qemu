@@ -197,6 +197,26 @@ static void test_input_info_verb(void)
     qtest_end();
 }
 
+/* the frame verb's hex is strict: a LONE trailing digit is not a byte
+ * (self-review F5, 2026-12-04 -- sscanf("%2x") accepted it and the parser
+ * then stepped past the NUL) */
+static void test_frame_hex_is_strict(void)
+{
+    char *rsp;
+
+    input_start();
+    rsp = qtest_hmp(global_qtest, "mmcs_frame \"05 02 0\"");
+    g_assert_nonnull(strstr(rsp, "bad hex"));
+    g_free(rsp);
+    rsp = qtest_hmp(global_qtest, "mmcs_frame \"05 0g\"");
+    g_assert_nonnull(strstr(rsp, "bad hex"));
+    g_free(rsp);
+    rsp = qtest_hmp(global_qtest, "mmcs_frame \"05 02 06\"");
+    g_assert_null(strstr(rsp, "bad hex"));
+    g_free(rsp);
+    qtest_end();
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -206,5 +226,6 @@ int main(int argc, char **argv)
     qtest_add_func("/mmcs/input/reverse_gear_frame", test_input_reverse_gear_frame);
     qtest_add_func("/mmcs/input/rejects_out_of_panel", test_input_rejects_out_of_panel);
     qtest_add_func("/mmcs/input/info_verb", test_input_info_verb);
+    qtest_add_func("/mmcs/input/frame_hex_is_strict", test_frame_hex_is_strict);
     return g_test_run();
 }
