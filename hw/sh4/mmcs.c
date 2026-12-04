@@ -99,6 +99,43 @@ static int mmcs_ftab_n;
 static uint8_t *mmcs_ftable_data;
 static size_t mmcs_ftable_len;
 
+/* GPS door wave 5 (2026-12-04): MMCS_FTAB_LOG -- the WHO-READS-THE-TABLE
+ * tape (env, default off; value = a decimal table entry index). With it
+ * set, every entry's FIRST read prints one line (name, va, size), and the
+ * named entry also prints one line per 4K page at its first read plus a
+ * running read count every 4096 reads. Purpose: answer "is the live
+ * registry's \Windows\default.fdf (table entry 16) read through this
+ * region at all, and how much of it". The read path's VALUE never
+ * changes: the knob only prints. */
+static int mmcs_ftab_log = -1;
+static uint8_t mmcs_ftab_seen[MMCS_MAX_FILES];
+static uint64_t mmcs_ftab_pages;      /* first 64 pages of the traced entry */
+static uint32_t mmcs_ftab_reads;
+
+static void mmcs_ftab_trace(int i, uint32_t va, uint32_t off, unsigned size)
+{
+    uint32_t page = (off - mmcs_ftab[i].tbl_off) >> 12;
+
+    if (!mmcs_ftab_seen[i]) {
+        mmcs_ftab_seen[i] = 1;
+        fprintf(stderr, "MMCS-FTAB: entry %i first read va=%08x size=%u "
+                "(load_va %08x, real %u)\n", i, va, size,
+                mmcs_ftab[i].load_va, mmcs_ftab[i].real);
+    }
+    if (i != mmcs_ftab_log) {
+        return;
+    }
+    if (page < 64 && !(mmcs_ftab_pages & (1ull << page))) {
+        mmcs_ftab_pages |= 1ull << page;
+        fprintf(stderr, "MMCS-FTAB: entry %i page %u first read va=%08x "
+                "size=%u (pages so far %02llx)\n", i, page, va, size,
+                (unsigned long long)mmcs_ftab_pages);
+    }
+    if (++mmcs_ftab_reads % 4096 == 0) {
+        fprintf(stderr, "MMCS-FTAB: entry %i reads=%u\n", i, mmcs_ftab_reads);
+    }
+}
+
 static uint64_t mmcs_files_read(void *opaque, hwaddr addr, unsigned size)
 {
     /* addr = offset within the FILES IO region; base VA = region start */
@@ -110,6 +147,9 @@ static uint64_t mmcs_files_read(void *opaque, hwaddr addr, unsigned size)
             uint64_t v = 0;
             if (off + size <= mmcs_ftable_len) {
                 memcpy(&v, mmcs_ftable_data + off, size);
+            }
+            if (mmcs_ftab_log >= 0) {
+                mmcs_ftab_trace(i, va, off, size);
             }
             return v;
         }
@@ -8494,6 +8534,17 @@ static void mmcs_init(MachineState *machine)
                     fprintf(stderr, "MMCS: FILES table %d files, span %08x-%08x\n",
                             mmcs_ftab_n, span_lo, span_hi);
                 }
+            }
+        }
+        if (getenv("MMCS_FTAB_LOG")) {
+            /* wave 5: the who-reads-the-table tape (prints only) */
+            mmcs_ftab_log = atoi(getenv("MMCS_FTAB_LOG"));
+            if (mmcs_ftab_log < 0 || mmcs_ftab_log >= mmcs_ftab_n) {
+                fprintf(stderr, "MMCS: FTAB_LOG entry %d out of range - off\n",
+                        mmcs_ftab_log);
+                mmcs_ftab_log = -1;
+            } else {
+                fprintf(stderr, "MMCS: FTAB_LOG on, entry %d\n", mmcs_ftab_log);
             }
         }
         const char *fsh = getenv("MMCS_FILESHADOW");
