@@ -8647,9 +8647,11 @@ static void mmcs_init(MachineState *machine)
             *(uint16_t *)(fbr + (0x9082ceac - 0x90800000)) = 0xC379;
             *(uint16_t *)(fbr + (0x90835f14 - 0x90800000)) = 0xC37A;
             *(uint16_t *)(fbr + (0x9083e1ec - 0x90800000)) = 0xC37B;
+            *(uint16_t *)(fbr + (0x9082cbf4 - 0x90800000)) = 0xC37C;
             fprintf(stderr, "MMCS: ROOTDBG traps @ROM 0x9082ceac "
                     "(#0x79 the create-park) + 0x90835f14 (#0x7A the "
-                    "ThreadStart) + 0x9083e1ec (#0x7B the RunApps)\n");
+                    "ThreadStart) + 0x9083e1ec (#0x7B the RunApps) + "
+                    "0x9082cbf4 (#0x7C the SC_CreateProc entry)\n");
         }
         if (getenv("MMCS_REGFIX")) {
             cpu->env.mmcs_regfix_active = 1;

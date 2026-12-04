@@ -1222,6 +1222,45 @@ void superh_cpu_do_interrupt(CPUState *cs)
             env->pc += 2;
             cs->exception_index = -1;
             return;
+        } else if (env->tra == (0x7Cu << 2)) {
+            /* 0x9082cbf4: mov.l r14,@-r15 (the SC_CreateProc entry) —
+             * print the r4 name (the create's first arg, a UTF-16 ptr). */
+            env->gregs[15] -= 4;
+            {
+                uint8_t w[4];
+                uint32_t r14 = env->gregs[14] & 0xffffffff;
+                memcpy(w, &r14, 4);
+                cpu_memory_rw_debug(cs, env->gregs[15] & 0xffffffff,
+                                    w, 4, 1);
+            }
+            {
+                static int n7c;
+                if (n7c++ < 40) {
+                    uint8_t nb[36];
+                    if (cpu_memory_rw_debug(cs, env->gregs[4] & 0xffffffff,
+                                            nb, sizeof(nb), 0) == 0) {
+                        char nm[18];
+                        int j, k = 0;
+                        for (j = 0; j + 1 < (int)sizeof(nb) && k < 16; j += 2) {
+                            uint16_t c = nb[j] | (nb[j + 1] << 8);
+                            if (!c) break;
+                            if (c >= 32 && c < 127) nm[k++] = (char)c;
+                            else nm[k++] = '?';
+                        }
+                        nm[k] = 0;
+                        fprintf(stderr, "MMCS-ROOT: CREATE-ENTRY name=%s "
+                                "(r4=%08x)\n", k ? nm : "(empty)",
+                                env->gregs[4] & 0xffffffff);
+                    } else {
+                        fprintf(stderr, "MMCS-ROOT: CREATE-ENTRY "
+                                "(r4=%08x unreadable)\n",
+                                env->gregs[4] & 0xffffffff);
+                    }
+                }
+            }
+            env->pc += 2;
+            cs->exception_index = -1;
+            return;
         } else if (env->tra == (0x7Bu << 2)) {
             /* 0x9083e1ec: mov.l r8,@-r15 (the RunApps's prologue) */
             env->gregs[15] -= 4;
