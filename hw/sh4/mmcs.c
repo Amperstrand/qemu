@@ -22,6 +22,7 @@
 #include "hw/sh4/sh.h"
 #include "hw/sh4/mmcs-ppsh.h"
 #include "hw/sh4/mmcs-2dg.h"
+#include "hw/sh4/mmcs-dtd.h"
 #include "hw/sh4/mmcs-regvt.h"
 #include "hw/sh4/mmcs-vintc.h"
 #include "hw/sh4/mmcs-pollsys.h"
@@ -8233,6 +8234,13 @@ static void mmcs_init(MachineState *machine)
         if (mmcs_env_on("MMCS_2DG")) {
             mmcs_2dg_carve();
         }
+        /* L82/S49 (the static46 contract): the DTD driver's remaining
+         * MMIO blocks — VI, the SRAM record (the w/h source!), the
+         * PIO banks, the misc read, the ADC — non-faulting so
+         * DTD_Init's mapping + register sweep run clean. */
+        if (mmcs_env_on("MMCS_DTD")) {
+            mmcs_dtd_carve();
+        }
         {
             const char *ds = getenv("MMCS_DUMP");
             if (ds && !mld_handoff) {
@@ -8650,9 +8658,11 @@ static void mmcs_init(MachineState *machine)
             *(uint16_t *)(fbr + (0x9082ceac - 0x90800000)) = 0xC379;
             *(uint16_t *)(fbr + (0x90835f14 - 0x90800000)) = 0xC37A;
             *(uint16_t *)(fbr + (0x9083e1ec - 0x90800000)) = 0xC37B;
+            *(uint16_t *)(fbr + (0x9082cbf4 - 0x90800000)) = 0xC37C;
             fprintf(stderr, "MMCS: ROOTDBG traps @ROM 0x9082ceac "
                     "(#0x79 the create-park) + 0x90835f14 (#0x7A the "
-                    "ThreadStart) + 0x9083e1ec (#0x7B the RunApps)\n");
+                    "ThreadStart) + 0x9083e1ec (#0x7B the RunApps) + "
+                    "0x9082cbf4 (#0x7C the SC_CreateProc entry)\n");
         }
         if (getenv("MMCS_REGFIX")) {
             cpu->env.mmcs_regfix_active = 1;
