@@ -1237,6 +1237,29 @@ void superh_cpu_do_interrupt(CPUState *cs)
                 static int n7c;
                 if (n7c++ < 40) {
                     uint8_t nb[36];
+                    /* the r5 cmdline first (the crash context for the
+                     * XitDbgr launches — the dying process's info!) */
+                    if (env->gregs[5] & 0xffffffff) {
+                        uint8_t cb[72];
+                        if (cpu_memory_rw_debug(cs,
+                                env->gregs[5] & 0xffffffff,
+                                cb, sizeof(cb), 0) == 0) {
+                            char cm[36];
+                            int j, k = 0;
+                            for (j = 0; j + 1 < (int)sizeof(cb)
+                                 && k < 34; j += 2) {
+                                uint16_t c = cb[j] | (cb[j + 1] << 8);
+                                if (!c) break;
+                                if (c >= 32 && c < 127) cm[k++] = (char)c;
+                                else cm[k++] = '?';
+                            }
+                            cm[k] = 0;
+                            if (k) {
+                                fprintf(stderr, "MMCS-ROOT: CREATE-CMDLINE "
+                                        "%s\n", cm);
+                            }
+                        }
+                    }
                     if (cpu_memory_rw_debug(cs, env->gregs[4] & 0xffffffff,
                                             nb, sizeof(nb), 0) == 0) {
                         char nm[18];
