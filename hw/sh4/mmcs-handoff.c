@@ -69,8 +69,23 @@ int mmcs_handoff_fired;
  * retirement. */
 int mmcs_p1_alias_enabled = 1;
 
+/* EXPERIMENT (2026-12-05, S265): MMCS_FLROM_KEEP=1 keeps the low 16 MB as
+ * RAM after the seam instead of retiring it. The vendor kernel maps kernel
+ * stacks and user slot pages into LOW physical memory (a TlsGetValue frame
+ * at VA 0xd1e3fe5c -> PA 0x7ae5c, measured with the mmcs_flight plugin; the
+ * guest UTLB shows asid-129 pages at PA 0x1dc000-0x1e8000): with the window
+ * retired every such access is an unassigned I/O access -- stores vanish,
+ * loads read 0 -- and the first function return of the SYS.dll driver
+ * thread goes to pr == 0. Default off (the retired shape). */
 void mmcs_handoff_retire_flrom(void *opaque)
 {
+    if (mmcs_handoff_flrom_mr && mmcs_handoff_sysmem
+        && getenv("MMCS_FLROM_KEEP")) {
+        fprintf(stderr, "MMCS-HANDOFF: FLROM window KEPT as RAM at phys "
+                "[0,16MB) (MMCS_FLROM_KEEP; the P1 servant-alias hook stays "
+                "off)\n");
+        return;
+    }
     if (mmcs_handoff_flrom_mr && mmcs_handoff_sysmem) {
         memory_region_del_subregion(mmcs_handoff_sysmem,
                                     mmcs_handoff_flrom_mr);
