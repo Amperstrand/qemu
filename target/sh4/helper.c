@@ -408,12 +408,14 @@ void mmcs_l86sr_repair(CPUSH4State *env)
  * stock path below is untouched when the knob is off.
  *
  * The stock masked-exception path asks for a reset and returns without
- * advancing env->pc, so cpu_handle_exception() clears the exception and
- * cpu_exec() re-executes the same instruction. In the MMCS_PIO world that
- * is the nested-exception save at 0x90822af6 (stc.l ssr,@-r5 with r5
- * wrapped past zero): ~1.8M fault attempts a second, guest time stopped,
- * gdb and SIGTERM unserved (card 07 report, section 5). On silicon a masked
- * exception is the reset exception.
+ * advancing env->pc, so cpu_exec() clears the exception and re-executes
+ * the same instruction. In the MMCS_PIO world that is the nested-exception
+ * save at 0x90822af6 (stc.l ssr,@-r5 with r5 wrapped past zero): guest
+ * time stops and nothing timer-driven runs again (card 07 report, section
+ * 5). The reset it asks for never restarts this guest: hw/sh4/mmcs.c
+ * registers no CPU reset (r2d.c does), so a system reset leaves pc where
+ * it is (a bare machine: HMP system_reset, pc unchanged). On silicon a
+ * masked exception is the reset exception.
  *
  * The first MMCS_BLFAULT_N such faults (default 8) each print one line with
  * the fault's own view -- pc, spc, ssr, expevt, INTEVT, sr, tea, r15, the
