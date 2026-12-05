@@ -76,11 +76,15 @@ int mmcs_p1_alias_enabled = 1;
  * guest UTLB shows asid-129 pages at PA 0x1dc000-0x1e8000): with the window
  * retired every such access is an unassigned I/O access -- stores vanish,
  * loads read 0 -- and the first function return of the SYS.dll driver
- * thread goes to pr == 0. Default off (the retired shape). */
+ * thread goes to pr == 0. Default off (the retired shape); on unless "0" (the
+ * repo convention -- the first cut was presence-based, so MMCS_FLROM_KEEP=0
+ * KEPT the window; caught by a three-arm icount sweep the same day). */
 void mmcs_handoff_retire_flrom(void *opaque)
 {
+    const char *keep = getenv("MMCS_FLROM_KEEP");
+
     if (mmcs_handoff_flrom_mr && mmcs_handoff_sysmem
-        && getenv("MMCS_FLROM_KEEP")) {
+        && keep && *keep && strcmp(keep, "0") != 0) {
         fprintf(stderr, "MMCS-HANDOFF: FLROM window KEPT as RAM at phys "
                 "[0,16MB) (MMCS_FLROM_KEEP; the P1 servant-alias hook stays "
                 "off)\n");
