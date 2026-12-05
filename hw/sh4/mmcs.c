@@ -8070,6 +8070,17 @@ static void mmcs_init(MachineState *machine)
         mmcs_sdhi_init();
     }
 
+    /* card 07 (2026-12-05): MMCS_PIO=1 -- the 0xFFC4x000 port banks
+     * (hw/sh4/sh7777.c sh7777_pio_init): bank 0 bit 8 reads 1 from reset,
+     * the hardware check SYS.dll's SYS_PIOThread polls every 100 ms before
+     * it raises its fatal exception. The banks are otherwise unassigned in
+     * this machine (sh7777_init has no caller). TOP-LEVEL gate like the
+     * SDHI one, so the qtest contract (tests/qtest/mmcs-pio-test.c) runs
+     * in every world; default off. */
+    if (mmcs_env_on("MMCS_PIO")) {
+        sh7777_pio_init();
+    }
+
     /* MLD acceptance-test mode (env MMCS_MLD=1): skip the OS boot entirely —
      * map the loader RAM image, our payload, and the test stub at phys 0.
      * MMCS_PAYLOAD = container file (mapped at phys 0x0A000000),

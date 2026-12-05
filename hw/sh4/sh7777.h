@@ -2,9 +2,14 @@
 #define HW_SH4_SH7777_H
 /* SH7777-class peripherals for the MMCS E12 machine: CMT/DMA block at
  * 0xFFC08000, INTC banks at 0xFFC4xxxx, CPG (PLL-lock status) at
- * 0xFFE70000. Implemented in hw/sh4/sh7777.c. */
+ * 0xFFE70000. Implemented in hw/sh4/sh7777.c. sh7777_init() has no caller
+ * in the machine; only the PIO view of the banks is wired (MMCS_PIO). */
 #include "hw/irq.h"
 void sh7777_init(qemu_irq cpu_irq);
+/* card 07: the four 0xFFC4x000 port banks with bank 0 bit 8 (the SYS.dll
+ * SYS_PIOThread hardware check) reading 1 from reset; pending/mask of the
+ * other bits as in sh7777_init's banks. */
+void sh7777_pio_init(void);
 void mmcs_chanflash_init(void);
 /* MMCS fork (L35/Linux lane): drafted SDHI0/1 host-controller model
  * (car-research emul-drafts/mmcs-sdhi.c; env MMCS_SDHI, default off) */
