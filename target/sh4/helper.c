@@ -30,6 +30,8 @@
 #include "exec/memory.h"
 #include "exec/address-spaces.h"
 #include "sysemu/runstate.h"
+#include "sysemu/cpus.h"
+#include "qemu/timer.h"
 #include "migration/vmstate.h"
 #include "migration/register.h"
 #endif
@@ -401,6 +403,121 @@ void mmcs_l86sr_repair(CPUSH4State *env)
     }
 }
 
+/* MMCS fork (card 09, S279): MMCS_BLFAULT -- a fault taken while SR.BL is
+ * set becomes VISIBLE and FINITE instead of a silent loop. Default off; the
+ * stock path below is untouched when the knob is off.
+ *
+ * The stock masked-exception path asks for a reset and returns without
+ * advancing env->pc, so cpu_handle_exception() clears the exception and
+ * cpu_exec() re-executes the same instruction. In the MMCS_PIO world that
+ * is the nested-exception save at 0x90822af6 (stc.l ssr,@-r5 with r5
+ * wrapped past zero): ~1.8M fault attempts a second, guest time stopped,
+ * gdb and SIGTERM unserved (card 07 report, section 5). On silicon a masked
+ * exception is the reset exception.
+ *
+ * The first MMCS_BLFAULT_N such faults (default 8) each print one line with
+ * the fault's own view -- pc, spc, ssr, expevt, INTEVT, sr, tea, r15, the
+ * KData nesting byte at 0x88679885, pr, pCurTh and the guest time -- and
+ * then the vCPU is stopped instead of looping:
+ *   MMCS_BLFAULT_PAUSE unset/0 : exit(MMCS_BLFAULT_EXITCODE, default 3) from
+ *                               the fault -- the same atexit path as the
+ *                               flight recorder's exact stop, so the dump is
+ *                               written; always bounded;
+ *   MMCS_BLFAULT_PAUSE=1       : vm_stop(RUN_STATE_GUEST_PANICKED) -- the
+ *                               emulator stays up for a gdb/QMP readback of
+ *                               the frozen world (best effort: it rides the
+ *                               same vCPU exit as the stock reset request).
+ * On this path spc/ssr and the EXPEVT register cell are still the PREVIOUS
+ * exception's context: the stock code saves the new one after this check.
+ * expevt= in the line is the pending code (cs->exception_index). The nesting
+ * byte and pCurTh are read by physical address (the P1 KData cells); a
+ * machine without them reads 0. */
+static int mmcs_env_int(const char *name, int dflt)
+{
+    const char *v = getenv(name);
+    return (v && *v) ? atoi(v) : dflt;
+}
+
+static bool mmcs_blfault_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        on = mmcs_env_flag("MMCS_BLFAULT");
+    }
+    return on;
+}
+
+static uint32_t mmcs_live_reg(CPUSH4State *env, int n)
+{
+    bool banked = n < 8 && (env->sr & (1u << SR_MD)) &&
+                  (env->sr & (1u << SR_RB));
+    return env->gregs[n + (banked ? 16 : 0)];
+}
+
+static void mmcs_blfault_report(CPUState *cs, CPUSH4State *env, int n)
+{
+    uint8_t nest = 0;
+    uint32_t pcur = 0;
+    int i;
+
+    cpu_physical_memory_read(0x08679885, &nest, 1);
+    cpu_physical_memory_read(0x08679894, &pcur, 4);
+    fprintf(stderr, "MMCS-BLFAULT[%d] t=%" PRId64 "ms pc=%08x spc=%08x "
+            "ssr=%08x expevt=%03x expreg=%03x intevt=%03x sr=%08x tea=%08x "
+            "r15=%08x nest=%02x pr=%08x pcur=%08x sleep=%d inj=%d\n", n,
+            qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL), env->pc, env->spc,
+            env->ssr, (unsigned)cs->exception_index, env->expevt,
+            env->intevt, env->sr, env->tea, env->gregs[15], nest, env->pr,
+            pcur, env->in_sleep, env->mmcs_evt_inject);
+    if (n != 1) {
+        return;
+    }
+    fprintf(stderr, "MMCS-BLFAULT[%d] ctx", n);
+    for (i = 0; i < 16; i++) {
+        fprintf(stderr, " r%d=%08x", i, mmcs_live_reg(env, i));
+    }
+    fprintf(stderr, " pr=%08x gbr=%08x vbr=%08x mach=%08x macl=%08x tra=%08x "
+            "sgr=%08x dbr=%08x banked_r15=%08x\n", env->pr, env->gbr,
+            env->vbr, env->mach, env->macl, env->tra, env->sgr, env->dbr,
+            env->gregs[23]);
+}
+
+static void mmcs_blfault_stop(int n)
+{
+    if (mmcs_env_flag("MMCS_BLFAULT_PAUSE")) {
+        fprintf(stderr, "MMCS-BLFAULT: fault %d taken with SR.BL set -- "
+                "vCPU stop requested (RUN_STATE_GUEST_PANICKED); the "
+                "emulator stays up for a gdb/QMP readback\n", n);
+        vm_stop(RUN_STATE_GUEST_PANICKED);
+        return;
+    }
+    fprintf(stderr, "MMCS-BLFAULT: fault %d taken with SR.BL set -- exiting "
+            "(the stock path re-executes the faulting instruction)\n", n);
+    fflush(stderr);
+    exit(mmcs_env_int("MMCS_BLFAULT_EXITCODE", 3));
+}
+
+/* true = the knob is on: the fault was reported and the stop was requested
+ * (the caller returns without delivering, like the stock path) */
+static bool mmcs_blfault(CPUState *cs, CPUSH4State *env)
+{
+    static int n;
+    int maxn;
+
+    if (!mmcs_blfault_on()) {
+        return false;
+    }
+    n++;
+    maxn = mmcs_env_int("MMCS_BLFAULT_N", 8);
+    if (n <= maxn) {
+        mmcs_blfault_report(cs, env, n);
+    }
+    if (n >= maxn) {
+        mmcs_blfault_stop(n);
+    }
+    return true;
+}
+
 void superh_cpu_do_interrupt(CPUState *cs)
 {
     {
@@ -473,6 +590,9 @@ void superh_cpu_do_interrupt(CPUState *cs)
                initrd, they need to be reloaded and the program counter
                should be loaded with the kernel entry point.
                qemu_system_reset_request takes care of that.  */
+            if (mmcs_blfault(cs, env)) {
+                return;
+            }
             qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
             return;
         }
