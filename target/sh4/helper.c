@@ -31,6 +31,7 @@
 #include "exec/address-spaces.h"
 #include "sysemu/runstate.h"
 #include "sysemu/cpus.h"
+#include "sysemu/cpu-timers.h"
 #include "qemu/timer.h"
 #include "migration/vmstate.h"
 #include "migration/register.h"
@@ -440,6 +441,40 @@ static int mmcs_env_int(const char *name, int dflt)
     return (v && *v) ? atoi(v) : dflt;
 }
 
+/* MMCS fork (card 05): MMCS_ICOUNT_TAG -- " icount=<n>", the raw instruction
+ * count (icount_get_raw()), appended to the fork's event lines: SYSCALL,
+ * KSLOT, the KAPIFIX garbage dispatch and MMCS-BLFAULT. Env MMCS_ICOUNT_TAG,
+ * on unless "0"; default off.
+ *
+ * WHY: an rr=record boot then logs each of those events with the instruction
+ * count it happened at, and the replay is stopped exactly there (HMP
+ * `replay_break <icount>` -- the vCPU stops when its executed count reaches
+ * the value, with that exception just delivered). Late-boot events become
+ * reachable without guessing a breakpoint address or a wall-clock moment.
+ *
+ * The count is read on the vCPU thread inside superh_cpu_do_interrupt, i.e.
+ * between two translation blocks, where cpu->neg.can_do_io is set -- the
+ * "Bad icount read" guard of icount_get_raw() cannot fire there. Without
+ * -icount the counter never moves: every tag reads icount=0.
+ *
+ * The tag is formatted first, so a line stays ONE fprintf: with the knob off
+ * the buffer is empty and the line's bytes are the stock ones. */
+#define MMCS_ICOUNT_TAG_MAX 32
+
+static void mmcs_icount_tag(char tag[MMCS_ICOUNT_TAG_MAX])
+{
+    static int on = -1;
+
+    tag[0] = '\0';
+    if (on < 0) {
+        on = mmcs_env_flag("MMCS_ICOUNT_TAG");
+    }
+    if (on) {
+        snprintf(tag, MMCS_ICOUNT_TAG_MAX, " icount=%" PRId64,
+                 icount_get_raw());
+    }
+}
+
 static bool mmcs_blfault_on(void)
 {
     static int on = -1;
@@ -461,16 +496,18 @@ static void mmcs_blfault_report(CPUState *cs, CPUSH4State *env, int n)
     uint8_t nest = 0;
     uint32_t pcur = 0;
     int i;
+    char tag[MMCS_ICOUNT_TAG_MAX];
 
     cpu_physical_memory_read(0x08679885, &nest, 1);
     cpu_physical_memory_read(0x08679894, &pcur, 4);
+    mmcs_icount_tag(tag);
     fprintf(stderr, "MMCS-BLFAULT[%d] t=%" PRId64 "ms pc=%08x spc=%08x "
             "ssr=%08x expevt=%03x expreg=%03x intevt=%03x sr=%08x tea=%08x "
-            "r15=%08x nest=%02x pr=%08x pcur=%08x sleep=%d inj=%d\n", n,
+            "r15=%08x nest=%02x pr=%08x pcur=%08x sleep=%d inj=%d%s\n", n,
             qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL), env->pc, env->spc,
             env->ssr, (unsigned)cs->exception_index, env->expevt,
             env->intevt, env->sr, env->tea, env->gregs[15], nest, env->pr,
-            pcur, env->in_sleep, env->mmcs_evt_inject);
+            pcur, env->in_sleep, env->mmcs_evt_inject, tag);
     if (n != 1) {
         return;
     }
@@ -479,9 +516,9 @@ static void mmcs_blfault_report(CPUState *cs, CPUSH4State *env, int n)
         fprintf(stderr, " r%d=%08x", i, mmcs_live_reg(env, i));
     }
     fprintf(stderr, " pr=%08x gbr=%08x vbr=%08x mach=%08x macl=%08x tra=%08x "
-            "sgr=%08x dbr=%08x banked_r15=%08x\n", env->pr, env->gbr,
+            "sgr=%08x dbr=%08x banked_r15=%08x%s\n", env->pr, env->gbr,
             env->vbr, env->mach, env->macl, env->tra, env->sgr, env->dbr,
-            env->gregs[23]);
+            env->gregs[23], tag);
 }
 
 static void mmcs_blfault_stop(int n)
@@ -552,14 +589,40 @@ void superh_cpu_do_interrupt(CPUState *cs)
      * FAULT classes only (expevt >= 0x040 AND != 0x160-trapa: address
      * errors, TLB violations, illegal instructions, the FPU class) —
      * the trapa/KCALL flood stays off; MMCS_EXCTRACE_ALL=1 adds it.
-     * Env MMCS_EXCTRACE (default off). */
+     * Env MMCS_EXCTRACE (default off).
+     *
+     * MMCS_EXCTRACE_FROM=<n> (card 05, 2026-12-06; default off): the tape
+     * starts at the n-th fault-class exception instead of at reset. The
+     * stock tape is the first 4000 lines, which a long boot spends on its
+     * first seconds; this one skips the first n faults (counted, not
+     * printed) and then prints up to 4000 lines as before. The index in
+     * brackets is the ordinal of the fault from reset, printed or not --
+     * a FROM=n tape opens with MMCS-EXCTRACE[n], and the index of the
+     * line before an event is the n that replays the tape from just
+     * before that event. Unset, "" or 0 = off = the stock tape. The
+     * counters are static storage and survive nothing (a snapshot
+     * restore, a vmstate load): after a restore the count starts again
+     * at 0. MMCS_EXCCTX lines follow their MMCS-EXCTRACE line, so they
+     * are bounded by the same window. */
     if (do_exp && getenv("MMCS_EXCTRACE")) {
-        static int mmcs_exctrace_n;
+        static int mmcs_exctrace_n, mmcs_exctrace_lines;
+        static int mmcs_exctrace_from, mmcs_exctrace_from_read;
         uint32_t expevt_v = cs->exception_index & 0xfff;
         int is_trapa = (expevt_v == 0x180);
         int all = getenv("MMCS_EXCTRACE_ALL") != NULL;
+        const char *from_s;
+        if (!mmcs_exctrace_from_read) {
+            mmcs_exctrace_from_read = 1;
+            from_s = getenv("MMCS_EXCTRACE_FROM");
+            if (from_s && *from_s) {
+                long v = strtol(from_s, NULL, 0);
+
+                mmcs_exctrace_from = v > INT_MAX ? INT_MAX : (v < 0 ? 0 : v);
+            }
+        }
         if (all || (expevt_v >= 0x040 && !is_trapa)) {
-            if (mmcs_exctrace_n < 4000) {
+            if (mmcs_exctrace_n >= mmcs_exctrace_from
+                && mmcs_exctrace_lines < 4000) {
                 int real_fault = (expevt_v == 0x0e0 || expevt_v == 0x060
                                   || expevt_v == 0x0c0 || expevt_v == 0x100
                                   || expevt_v == 0x120);
@@ -579,6 +642,7 @@ void superh_cpu_do_interrupt(CPUState *cs)
                             env->gregs[8], env->gregs[9], env->gregs[10], env->gregs[11],
                             env->gregs[14], env->gregs[15]);
                 }
+                mmcs_exctrace_lines++;
             }
             mmcs_exctrace_n++;
         }
@@ -1012,16 +1076,19 @@ void superh_cpu_do_interrupt(CPUState *cs)
      * calibration: TRA 0x71 = RegQueryValueExW per the REGFIX hook). */
     if (getenv("MMCS_SYSTRACE") && do_exp
         && (env->pc & 1 || env->pc >= 0xffff0000)) {
+        char tag[MMCS_ICOUNT_TAG_MAX];
+
         /* flycast wince.h pattern: CE syscalls = odd/hi fetch exceptions.
          * L33: sr/ssr/spc/r15 added — the nested-slot decode needs the
          * MODE at the trap boundary (user P4 fetch = 0x0e0 native;
          * kernel slot calls arrive 0x180->KSLOT or via rte re-entry). */
+        mmcs_icount_tag(tag);
         fprintf(stderr, "SYSCALL exp=%03x pc=%08x sr=%08x ssr=%08x "
                 "spc=%08x r15=%08x r4=%08x r5=%08x "
-                "r6=%08x r7=%08x pr=%08x\n", cs->exception_index, env->pc,
+                "r6=%08x r7=%08x pr=%08x%s\n", cs->exception_index, env->pc,
                 env->sr, env->ssr, env->spc, env->gregs[15],
                 env->gregs[4], env->gregs[5], env->gregs[6], env->gregs[7],
-                env->pr);
+                env->pr, tag);
         /* MMCS_MODNAME (2026-12-02, the first-child-death spike): at the
          * LDRGetModByName kcall (slot 0xfffff9d1, r5 = the UTF-16 name in
          * the caller's context) print the name, bounded -- so the module
@@ -2133,11 +2200,14 @@ void superh_cpu_do_interrupt(CPUState *cs)
         && mmcs_plausible_code(env->pr)) {
         static int nkd;
         if (nkd++ < 32) {
+            char tag[MMCS_ICOUNT_TAG_MAX];
+
+            mmcs_icount_tag(tag);
             fprintf(stderr, "MMCS: KAPIFIX garbage dispatch pc=%08x "
                     "pr=%08x exp=%03x tea=%08x r4=%08x r15=%08x"
-                    " -> failed-call return\n", env->pc,
+                    " -> failed-call return%s\n", env->pc,
                     env->pr, cs->exception_index, env->tea, env->gregs[4],
-                    env->gregs[15]);
+                    env->gregs[15], tag);
         }
         env->gregs[0] = 0;
         env->pc = env->pr;
@@ -3231,8 +3301,11 @@ fileview_done:;
         && mmcs_ilkfix_user_seen) {
         static int nks;
         if (nks++ < 32) {
+            char tag[MMCS_ICOUNT_TAG_MAX];
+
+            mmcs_icount_tag(tag);
             fprintf(stderr, "MMCS: KSLOT kernel-mode slot call pc=%08x "
-                    "pr=%08x -> 0x0e0\n", env->pc, env->pr);
+                    "pr=%08x -> 0x0e0%s\n", env->pc, env->pr, tag);
         }
         env->tea = env->pc;
         cs->exception_index = 0x0e0;
