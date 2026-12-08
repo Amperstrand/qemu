@@ -1255,6 +1255,19 @@ uint32_t mmcs_l19_cadence_ms = 1000;
 static void mmcs_l26_scan(void);
 int mmcs_l26_armed;
 int mmcs_l26m_armed;
+/* S284/static58 F1: the lpce-transfer completion knob (MMCS_L26CE) */
+static int mmcs_l26ce_armed(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        on = getenv("MMCS_L26CE") != NULL;
+        if (on) {
+            fprintf(stderr, "MMCS: L26CE armed (the lpce transfer "
+                    "completion, static58 F1)\n");
+        }
+    }
+    return on;
+}
 uint32_t mmcs_l26_cadence_ms = 2000;
 /* L68/S219: the live KData user page (MMCS_L68KD; full block below) */
 int mmcs_l68_kd_on(void);
@@ -2768,6 +2781,53 @@ static void mmcs_l26_scan(void)
                             qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL), tva,
                             wobj, obj49);
                     continue;
+                }
+            }
+        }
+        /* MMCS fork (S284/static58 F1): MMCS_L26CE — the lpce
+         * transfer completion. The vendor's wake does bookkeeping
+         * the bare MakeRun skips: lpce->base = pTh->lpProxy;
+         * lpce->size = pTh->lpPendProxy; pTh->lpProxy = 0; wCount++
+         * (the nonce that stale-ages older stamps). Without it the
+         * woken thread's teardown (0x90837d28) walks lpce->base (=0),
+         * unlinks nothing, returns a FALSE WAIT_OBJECT_0 with the
+         * proxies still linked; the frame is reused, the stale proxy
+         * decays (pTh 906a4718 -> 0), and the next SetEvent on the
+         * manual-reset event derefs NULL+0x42 in WakeOneThreadFlat
+         * (the vendor reads [proxy+0x1c] BEFORE the nonce test —
+         * static58 §0). Gate: only the linked class (lpProxy != 0)
+         * and only INFINITE waiters ([th+0x200] == 0xffffffff — the
+         * timed class sits on the sleep list and needs SleepqDequeue
+         * + wCount2++; it times out by itself). Default off. */
+        if (mmcs_l26ce_armed()) {
+            uint32_t pa34 = mmcs_l32_stack_pa(tva + 0x34);
+            uint32_t pa42 = mmcs_l32_stack_pa(tva + 0x42);
+            uint32_t pa_tmo = mmcs_l32_stack_pa(tva + 0x200);
+            uint32_t lpx = 0, wcnt = 0, tmo = 0;
+            if (pa34) {
+                cpu_physical_memory_read(pa34, &lpx, 4);
+            }
+            if (pa42) {
+                cpu_physical_memory_read(pa42, &wcnt, 4);
+            }
+            if (pa_tmo) {
+                cpu_physical_memory_read(pa_tmo, &tmo, 4);
+            }
+            if (lpx != 0 && tmo == 0xffffffff) {
+                uint32_t pa_l4 = mmcs_l32_stack_pa(wobj + 4);
+                uint32_t pa_l8 = mmcs_l32_stack_pa(wobj + 8);
+                uint32_t zero = 0;
+                if (pa_l4 && pa_l8 && pa34 && pa42) {
+                    cpu_physical_memory_write(pa_l4, &lpx, 4);   /* base  = lpProxy   */
+                    cpu_physical_memory_write(pa_l8, &wblk, 4);  /* size  = lpPend    */
+                    cpu_physical_memory_write(pa34, &zero, 4);   /* lpProxy = 0       */
+                    wcnt++;
+                    cpu_physical_memory_write(pa42, &wcnt, 4);   /* wCount++ (nonce)  */
+                    fprintf(stderr, "MMCS-L26CE: t=%" PRId64 "ms "
+                            "transfer thread %08x lpce %08x base "
+                            "%08x -> %08x wCount %u\n",
+                            qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL),
+                            tva, wobj, wblk, lpx, wcnt);
                 }
             }
         }
