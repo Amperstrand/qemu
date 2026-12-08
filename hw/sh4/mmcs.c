@@ -2857,8 +2857,32 @@ static void mmcs_l26_scan(void)
          * v6 guard's inversion then no-op'ed every delivery on the
          * BLOCKED wrong target; live-caught by the L36 marker
          * readback) — the L36/L37 discipline */
-        cpu_physical_memory_write(0x1F00E200, mmcs_l26_stub,
-                                  sizeof mmcs_l26_stub);
+        /* MMCS fork (S197/static60 C''): MMCS_L26SK — skip the
+         * prologue. The stub's .Lsw pool word (+0x84) targets
+         * SaveAndResched 0x90822b68 (a PARTIAL-frame contract: 7
+         * cells r8-r13 at the delivery instant t1 while the OUT
+         * thread's pc/sp/ssr stay at its last stock save t0 — the
+         * thread re-executes t0's pc with t1's registers: THE
+         * POISON, static60 §0.3). With the knob the word targets
+         * resched 0x90822b7e instead: the delivery writes NO
+         * context cell of the OUT thread — its frame stays the
+         * coherent snapshot its last stock save made. The forced
+         * switch and the markers are unchanged. Default off. */
+        uint8_t stub_img[sizeof mmcs_l26_stub];
+        memcpy(stub_img, mmcs_l26_stub, sizeof mmcs_l26_stub);
+        static int l26sk = -1;
+        if (l26sk < 0) {
+            l26sk = getenv("MMCS_L26SK") != NULL;
+            if (l26sk) {
+                fprintf(stderr, "MMCS: L26SK armed (the stub skips "
+                        "the partial-frame prologue — static60 C'')\n");
+            }
+        }
+        if (l26sk) {
+            stub_img[0x84] = 0x7e;  /* resched 0x90822b7e */
+        }
+        cpu_physical_memory_write(0x1F00E200, stub_img,
+                                  sizeof stub_img);
         cpu_physical_memory_write(0x1F00E200 + 0x6c, &tva, 4);
         cpu_physical_memory_write(0x1F00E200 + 0x68,
                                   &(uint32_t){ MMCS_L26_STUB_VA + 0xf0 }, 4);
