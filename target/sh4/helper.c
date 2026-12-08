@@ -604,6 +604,86 @@ void superh_cpu_do_interrupt(CPUState *cs)
      * restore, a vmstate load): after a restore the count starts again
      * at 0. MMCS_EXCCTX lines follow their MMCS-EXCTRACE line, so they
      * are bounded by the same window. */
+    /* L82/S56 (static55's spec, Option B): MMCS_KSBND — the kstack
+     * boundary backstop. The vendor's stack guard is commit-time-only
+     * (silent on recycled blocks with pre-committed pages — the
+     * static54 decode); this knob enforces the vendor's own invariant
+     * at the exception entry instead: the faulting SP must never be
+     * below the block's base (D0: the exhaustion's signature) and the
+     * CALLSTACK must never land in the block's first page (D2).
+     * Key B (the fork's census already reads it): the TCB's
+     * dwOrigBase/dwOrigStkSize at +0x20/+0x24. The KILL is Option B
+     * (the host kill): the register rewrite to the vendor's own
+     * NKExitThread stub with STATUS_STACK_OVERFLOW — the thread dies
+     * through vendor code. v1: kernel-mode faults only; row G (the SP
+     * outside the KVM window) and rows D3/D4/D5 are log-only. */
+    if (do_exp && getenv("MMCS_KSBND")
+        && (env->sr & (1u << SR_MD))
+        && (env->pc & 0xffffffff) < 0x9083c050) {  /* not already dying */
+        static int ksbnd_kills, ksbnd_lines;
+        static int ksbnd_armed = -1;
+        uint32_t s15 = env->gregs[15] & 0xffffffff;
+        if (ksbnd_armed < 0) {
+            ksbnd_armed = 1;
+            fprintf(stderr, "MMCS: KSBND armed (the kstack boundary "
+                    "backstop, Option B)\n");
+        }
+        if (s15 >= 0xd0000000 && s15 < 0xe0000000) {
+            uint32_t pth = 0, base = 0, size = 0;
+            cpu_physical_memory_read(0x08679894, &pth, 4);
+            if (pth >= 0x90600000 && pth < 0x90800000) {
+                cpu_physical_memory_read((pth & 0x1fffffff) + 0x20,
+                                         &base, 4);
+                cpu_physical_memory_read((pth & 0x1fffffff) + 0x24,
+                                         &size, 4);
+            }
+            if (base >= 0xd0000000 && base < 0xe0000000
+                && size == 0x10000) {
+                int do_kill = 0;
+                const char *cls = "D5-ok";
+                if (s15 < base) {
+                    do_kill = 1;
+                    cls = "D0-kill-under";
+                } else {
+                    uint32_t pcstk = (s15 - 0x80) & 0xffffffff;
+                    uint32_t room = (pcstk & 0xfffff000) - base;
+                    if (pcstk < base) {
+                        do_kill = 1;
+                        cls = "D1-kill-under";
+                    } else if (room < 0x1000) {
+                        do_kill = 1;
+                        cls = "D2-kill";
+                    } else if (room < 0x2000) {
+                        cls = "D3-flag";
+                    } else if (room >= 0x10000) {
+                        cls = "D4-foreign";
+                    }
+                }
+                if (ksbnd_lines < 200) {
+                    ksbnd_lines++;
+                    fprintf(stderr, "MMCS-KSBND: %s sp=%08x base=%08x "
+                            "pth=%08x evt=%03x pc=%08x\n",
+                            cls, s15, base, pth,
+                            cs->exception_index & 0xfff,
+                            env->pc & 0xffffffff);
+                }
+                if (do_kill && ksbnd_kills < 64) {
+                    ksbnd_kills++;
+                    fprintf(stderr, "MMCS-KSBND: KILL %d (%s) — "
+                            "NKExitThread(STATUS_STACK_OVERFLOW)\n",
+                            ksbnd_kills, cls);
+                    /* Option B: the host kill — the vendor's exit
+                     * stub, the fatal status, the faulting pc */
+                    env->gregs[4] = 0xC00000FD;
+                    env->gregs[5] = env->pc & 0xffffffff;
+                    env->pc = 0x9083be50;
+                    env->sr |= (1u << SR_MD);
+                    cs->exception_index = -1;
+                    return;
+                }
+            }
+        }
+    }
     if (do_exp && getenv("MMCS_EXCTRACE")) {
         static int mmcs_exctrace_n, mmcs_exctrace_lines;
         static int mmcs_exctrace_from, mmcs_exctrace_from_read;
