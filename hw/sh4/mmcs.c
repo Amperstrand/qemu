@@ -2800,29 +2800,48 @@ static void mmcs_l26_scan(void)
          * timed class sits on the sleep list and needs SleepqDequeue
          * + wCount2++; it times out by itself). Default off. */
         if (mmcs_l26ce_armed()) {
-            uint32_t pa34 = mmcs_l32_stack_pa(tva + 0x34);
-            uint32_t pa42 = mmcs_l32_stack_pa(tva + 0x42);
-            uint32_t pa_tmo = mmcs_l32_stack_pa(tva + 0x200);
+            /* the TCB cells come from the arena snapshot (the
+             * filter's own read path — the P1 resolution does not
+             * cover the TCB arena's later cells!) */
             uint32_t lpx = 0, wcnt = 0, tmo = 0;
-            if (pa34) {
-                cpu_physical_memory_read(pa34, &lpx, 4);
+            memcpy(&lpx, arena + o + 0x34, 4);
+            memcpy(&wcnt, arena + o + 0x42, 4);
+            if (o + 0x204 <= sizeof arena) {
+                memcpy(&tmo, arena + o + 0x200, 4);
             }
-            if (pa42) {
-                cpu_physical_memory_read(pa42, &wcnt, 4);
-            }
-            if (pa_tmo) {
-                cpu_physical_memory_read(pa_tmo, &tmo, 4);
+            if (getenv("MMCS_L26CE_DBG")) {
+                fprintf(stderr, "MMCS-L26CE: gate inputs t=%" PRId64
+                        "ms th %08x lpce %08x lpx %08x tmo %08x "
+                        "wcnt %u\n",
+                        qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL),
+                        tva, wobj, lpx, tmo, wcnt);
+                /* the TCB window dump: +0x28..+0x60 + +0x1f0..+0x210
+                 * (the real lpProxy/wCount/timeout cells' hunt!) */
+                for (uint32_t wo = 0x28; wo + 4 <= 0x214; wo += 4) {
+                    uint32_t wv = 0;
+                    if (o + wo + 4 <= sizeof arena) {
+                        memcpy(&wv, arena + o + wo, 4);
+                    }
+                    fprintf(stderr, "MMCS-L26CE:   th+%03x = %08x\n",
+                            wo, wv);
+                }
             }
             if (lpx != 0 && tmo == 0xffffffff) {
                 uint32_t pa_l4 = mmcs_l32_stack_pa(wobj + 4);
                 uint32_t pa_l8 = mmcs_l32_stack_pa(wobj + 8);
                 uint32_t zero = 0;
-                if (pa_l4 && pa_l8 && pa34 && pa42) {
+                /* the TCB writes go to the guest's physical TCB
+                 * page (the arena's own PA base + the offset) */
+                if (pa_l4 && pa_l8) {
                     cpu_physical_memory_write(pa_l4, &lpx, 4);   /* base  = lpProxy   */
                     cpu_physical_memory_write(pa_l8, &wblk, 4);  /* size  = lpPend    */
-                    cpu_physical_memory_write(pa34, &zero, 4);   /* lpProxy = 0       */
+                    memcpy(arena + o + 0x34, &zero, 4);          /* keep the snapshot in step */
+                    cpu_physical_memory_write(0x10680000 + o + 0x34,
+                                             &zero, 4);           /* lpProxy = 0       */
                     wcnt++;
-                    cpu_physical_memory_write(pa42, &wcnt, 4);   /* wCount++ (nonce)  */
+                    memcpy(arena + o + 0x42, &wcnt, 4);
+                    cpu_physical_memory_write(0x10680000 + o + 0x42,
+                                             &wcnt, 4);           /* wCount++ (nonce)  */
                     fprintf(stderr, "MMCS-L26CE: t=%" PRId64 "ms "
                             "transfer thread %08x lpce %08x base "
                             "%08x -> %08x wCount %u\n",
