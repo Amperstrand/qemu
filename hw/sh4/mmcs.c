@@ -1350,12 +1350,11 @@ static void mmcs_l82rst_stage1(void)
  * misdecodes this group as stc — the S80 lesson). */
 static void mmcs_l82rst_stage2(void)
 {
-    static int fired;
+    static int fired;   /* the DELIVERY landed (not the attempt!) */
     const char *rst = getenv("MMCS_L82RST");
     if (!rst || strcmp(rst, "2") || fired) {
         return;
     }
-    fired = 1;
     fprintf(stderr, "MMCS-L82RST: stage-2a (the parked-waiter "
             "hijack: the legal kernel-API context)\n");
     /* the stubs: STUB-A (the create) at the KILLSTK +0x200,
@@ -1411,6 +1410,7 @@ static void mmcs_l82rst_stage2(void)
             cpu_physical_memory_write(pa + 0x64, &newpr, 4);
             cpu_physical_memory_write(pa + 0xb0, &newsp, 4);
             cpu_physical_memory_write(pa + 0x88, &newr0, 4);
+            fired = 1;   /* the delivery landed — stop scanning */
             fprintf(stderr, "MMCS-L82RST:   hijacked TCB %08x "
                     "(kbase %08x, ctxpc %08x) pc->%08x sp->%08x"
                     "\n", tva, kb, ctxpc, newpc, newsp);
