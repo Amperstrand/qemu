@@ -2733,14 +2733,23 @@ static void mmcs_l26_scan(void)
              * parked-thread roster. Plus the d0270000 block's top
              * words (the walker's residue). */
             if (getenv("MMCS_DEVDUMP") && getenv("MMCS_DEVDUMP2")) {
+                /* v4 (static65 §7): the WIDER window — the heap's
+                 * extent was never established (the highest named
+                 * TCB 906ff024 sits 0xFDC below the old top!):
+                 * scan the full 1MB past the arena base. */
+                static uint8_t warena[0x100000];
+                uint32_t wlen = 0x100000;
+                cpu_physical_memory_read(0x10680000, warena, wlen);
+                uint8_t *scan_base = warena;
+                uint32_t scan_len = wlen;
                 int n = 0;
-                for (uint32_t o = 0; o + 0x234 <= sizeof darena;
+                for (uint32_t o = 0; o + 0x234 <= scan_len;
                      o += 4) {
                     uint32_t rpc = 0, kb = 0, tmo = 0, lpx = 0;
-                    memcpy(&kb, darena + o + 0x20, 4);
-                    memcpy(&rpc, darena + o + 0xb4, 4);
-                    memcpy(&lpx, darena + o + 0x34, 4);
-                    memcpy(&tmo, darena + o + 0x200, 4);
+                    memcpy(&kb, scan_base + o + 0x20, 4);
+                    memcpy(&rpc, scan_base + o + 0xb4, 4);
+                    memcpy(&lpx, scan_base + o + 0x34, 4);
+                    memcpy(&tmo, scan_base + o + 0x200, 4);
                     int pc_ok = (rpc >= 0x90800000
                                  && rpc < 0x90a00000)
                         || (rpc >= 0xc0000000 && rpc < 0xc1000000);
@@ -2755,7 +2764,23 @@ static void mmcs_l26_scan(void)
                     }
                 }
                 fprintf(stderr, "MMCS-DEVDUMP2: %d parked threads "
-                        "total\n", n);
+                        "total (the 1MB window)\n", n);
+                for (uint32_t o = 0; o + 0x234 <= scan_len;
+                     o += 4) {
+                    uint32_t kb = 0, rpc = 0;
+                    memcpy(&kb, scan_base + o + 0x20, 4);
+                    memcpy(&rpc, scan_base + o + 0xb4, 4);
+                    if (kb == 0xd0270000) {
+                        fprintf(stderr, "MMCS-DEVDUMP2: WALKER "
+                                "match at %08x pc %08x %s\n",
+                                0x90680000 + o, rpc,
+                                ((rpc >= 0x90800000
+                                  && rpc < 0x90a00000)
+                                 || (rpc >= 0xc0000000
+                                     && rpc < 0xc1000000))
+                                ? "PC-VALID" : "pc-bad");
+                    }
+                }
                 /* the d027 block's top (the walker's residue) */
                 uint32_t top[8];
                 cpu_physical_memory_read(0x10270000 + 0x1000 * 0x0,
