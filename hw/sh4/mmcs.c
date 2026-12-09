@@ -2904,7 +2904,6 @@ static void mmcs_l26_scan(void)
                     "daemon parked\n", mmcs_l26_total);
             mmcs_l82rst_probe();   /* the storm worlds' call too */
             mmcs_l82rst_stage1();  /* S79: the storm worlds too */
-            mmcs_l82rst_stage2();  /* S80: the storm worlds too */
             /* v4b: the DEVDUMP fires on BOTH park paths (the s69
              * lesson: the hard-cap park bypassed the quiet-branch
              * hook — the dump never ran!) */
@@ -2975,7 +2974,6 @@ static void mmcs_l26_scan(void)
                 mmcs_l26_total);
         mmcs_l82rst_probe();   /* s76 fix: the QUIET branch's call! */
         mmcs_l82rst_stage1();  /* S79: the stage-1 creation */
-        mmcs_l82rst_stage2();  /* S80: the stage-2a hijack */
         /* MMCS fork (S66/static63): MMCS_DEVDUMP — one-shot dump of
          * the devmgr walk thread's TCB at the quiet park (the frozen
          * register readback the static63 spec asks for). Scans the
@@ -3121,6 +3119,9 @@ static void mmcs_l26_scan(void)
         mmcs_l26_armed = 0;
         mmcs_l26_quiet = 0;
     }
+    mmcs_l82rst_stage2();  /* S83: the per-scan retry (the
+                            * candidate's presence is run-dependent;
+                            * the park-branch hook only fired once!) */
     if (!mmcs_l26_armed) {
         return;
     }
