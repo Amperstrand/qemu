@@ -2654,6 +2654,48 @@ static void mmcs_l26_scan(void)
                 "daemon parked at %u deliveries\n",
                 qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL), mmcs_l26_quiet,
                 mmcs_l26_total);
+        /* MMCS fork (S66/static63): MMCS_DEVDUMP — one-shot dump of
+         * the devmgr walk thread's TCB at the quiet park (the frozen
+         * register readback the static63 spec asks for). Scans the
+         * TCB arena for the dwOrigBase == 0xd0270000 owner and
+         * prints its saved context (+0x60..+0xB8: flags/r0/sp/pc/
+         * ssr/r8-r13), the wait cells (+0x14c lpce, +0x34 lpProxy,
+         * +0x42 wCount, +0x1f8 lpPend) and the timeout (+0x200). */
+        if (getenv("MMCS_DEVDUMP")) {
+            static uint8_t darena[0x80000];
+            cpu_physical_memory_read(0x10680000, darena,
+                                     sizeof darena);
+            for (uint32_t o = 0; o + 0x204 <= sizeof darena;
+                 o += 4) {
+                uint32_t kb = 0;
+                memcpy(&kb, darena + o + 0x20, 4);
+                if (kb == 0xd0270000) {
+                    uint32_t tva = 0x90680000 + o;
+                    fprintf(stderr, "MMCS-DEVDUMP: devmgr TCB "
+                            "%08x (arena +%x)\n", tva, o);
+                    for (uint32_t wo = 0x60; wo + 0x10 <= 0xB8 + 4;
+                         wo += 0x10) {
+                        fprintf(stderr, "MMCS-DEVDUMP:   "
+                                "th+%03x %08x %08x %08x %08x\n",
+                                wo,
+                                *(uint32_t *)(darena + o + wo),
+                                *(uint32_t *)(darena + o + wo + 4),
+                                *(uint32_t *)(darena + o + wo + 8),
+                                *(uint32_t *)(darena + o + wo + 12));
+                    }
+                    fprintf(stderr, "MMCS-DEVDUMP:   +0x14c lpce"
+                            " %08x  +0x34 lpx %08x  +0x42 wcnt"
+                            " %08x  +0x1f8 lpend %08x  +0x200 tmo"
+                            " %08x\n",
+                            *(uint32_t *)(darena + o + 0x14c),
+                            *(uint32_t *)(darena + o + 0x34),
+                            *(uint32_t *)(darena + o + 0x42),
+                            *(uint32_t *)(darena + o + 0x1f8),
+                            *(uint32_t *)(darena + o + 0x200));
+                    break;
+                }
+            }
+        }
         mmcs_l26_armed = 0;
         mmcs_l26_quiet = 0;
     }
