@@ -1256,6 +1256,7 @@ static void mmcs_l26_scan(void);
 static void mmcs_l82rst_probe(void);
 static void mmcs_l82rst_stage1(void);
 static void mmcs_l82rst_stage2(void);
+static void mmcs_l82rst_verify_timer(void *unused);
 static uint8_t mmcs_l26_stub[];  /* fwd: defined below (the L26 block) */
 int mmcs_l26_armed;
 int mmcs_l26m_armed;
@@ -1411,6 +1412,15 @@ static void mmcs_l82rst_stage2(void)
             cpu_physical_memory_write(pa + 0xb0, &newsp, 4);
             cpu_physical_memory_write(pa + 0x88, &newr0, 4);
             fired = 1;   /* the delivery landed — stop scanning */
+            /* the verify rides a +3s timer (the L26's re-arm
+             * never comes in the quiet world!) */
+            {
+                QEMUTimer *vt = timer_new_ms(
+                    QEMU_CLOCK_VIRTUAL,
+                    mmcs_l82rst_verify_timer, NULL);
+                timer_mod(vt, qemu_clock_get_ms(
+                    QEMU_CLOCK_VIRTUAL) + 3000);
+            }
             fprintf(stderr, "MMCS-L82RST:   hijacked TCB %08x "
                     "(kbase %08x, ctxpc %08x) pc->%08x sp->%08x"
                     "\n", tva, kb, ctxpc, newpc, newsp);
@@ -1449,6 +1459,11 @@ static void mmcs_l82rst_stage2(void)
 /* S81: the stage-2's readback — the post-delivery state (the
  * marker cells + the hijacked T's state) checked at the L32's
  * quiet park (the delivery had ~seconds to land). */
+static void mmcs_l82rst_verify(void);
+static void mmcs_l82rst_verify_timer(void *unused)
+{
+    mmcs_l82rst_verify();
+}
 static void mmcs_l82rst_verify(void)
 {
     static int done;
@@ -2962,7 +2977,6 @@ static void mmcs_l26_scan(void)
         mmcs_l26_quiet = 0;
         if (!mmcs_l26_armed) {
             mmcs_l26_armed = 1;
-            mmcs_l82rst_verify();
             fprintf(stderr, "MMCS-L26: t=%" PRId64 "ms movement while "
                     "parked - re-armed (%u deliveries used)\n",
                     qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL), mmcs_l26_total);
