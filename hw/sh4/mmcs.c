@@ -1254,9 +1254,86 @@ uint32_t mmcs_l19_cadence_ms = 1000;
 /* L26: the DoWait-orphan wake daemon (full block + decode below) */
 static void mmcs_l26_scan(void);
 static void mmcs_l82rst_probe(void);
+static void mmcs_l82rst_stage1(void);
 int mmcs_l26_armed;
 int mmcs_l26m_armed;
 uint32_t mmcs_cowfix_lookup(uint32_t va);  /* S73: the COW map (helper.c) */
+/* S79/static66 §2.1 stage-1: MMCS_L82RST=1 — the marker-only
+ * thread creation (the CreateKernelThread legality test in the
+ * slot context). THE MARKER STUB (the new thread's start fn,
+ * at the KILLSTK page +0x200): writes 0x4C38324D ("L82M") to
+ * the page's +0xF8 cell and returns — KTBFf then exits the
+ * thread cleanly. THE CREATE STUB (at the page base, the parked
+ * L26 stub's slot): loads r4=start, r5=0, r6=1 (prio), r7=0,
+ * jsr CreateKernelThread (0x9083bc80), stores the returned
+ * handle to the page's +0xF4, rts. The ride: the L26's slot
+ * (evt 0x280, PA 0x0867A050) + the l16 tick delivery — the
+ * stub runs in the anonymous-KCall slot context. ORACLE: the
+ * marker at PA 0x1F00E2F8 + a nonzero handle at 0x1F00E2F4. */
+static void mmcs_l82rst_stage1(void)
+{
+    static int fired;
+    const char *rst = getenv("MMCS_L82RST");
+    if (!rst || strcmp(rst, "1") || fired) {
+        return;
+    }
+    fired = 1;
+    fprintf(stderr, "MMCS-L82RST: stage-1 (the marker-only thread "
+            "creation via the L26 ride)\n");
+    /* the marker stub (the start function) at VA 0xBF00E400 */
+    static const uint8_t marker_stub[] = {
+        0x02, 0xD1, 0x03, 0xD0, 0x06, 0x21, 0x2B, 0x00,
+        0x09, 0x00, 0x09, 0x00,
+        0xF8, 0xE2, 0x00, 0xBF,   /* the cell: 0xBF00E2F8 */
+        0x4D, 0x32, 0x38, 0x4C,   /* the magic: "L82M" */
+    };
+    cpu_physical_memory_write(0x1F00E400, marker_stub,
+                              sizeof marker_stub);
+    /* the create stub at the page base (the parked L26 slot) */
+    static const uint8_t create_stub[] = {
+        0x05, 0xD4,             /* +00 mov.l @(20,pc),r4 */
+        0x00, 0x75,             /* +02 mov #0,r5 */
+        0x05, 0xD6,             /* +04 mov.l @(20,pc),r6 */
+        0x00, 0x77,             /* +06 mov #0,r7 */
+        0x05, 0xD3,             /* +08 mov.l @(20,pc),r3 */
+        0x0B, 0x43,             /* +0A jsr @r3 */
+        0x09, 0x00,             /* +0C nop (delay) */
+        0x05, 0xD1,             /* +0E mov.l @(20,pc),r1 */
+        0x06, 0x21,             /* +10 mov.l r0,@r1 */
+        0x2B, 0x00,             /* +12 rts */
+        0x09, 0x00,             /* +14 nop (delay) */
+        0x09, 0x00,             /* +16 pad */
+        0x00, 0xE4, 0x00, 0xBF, /* +18 r4 = 0xBF00E400 (start) */
+        0x01, 0x00, 0x00, 0x00, /* +1C r6 = 1 (prio) */
+        0x80, 0xBC, 0x83, 0x90, /* +20 r3 = 0x9083bc80 */
+        0xF4, 0xE2, 0x00, 0xBF, /* +24 r1 = 0xBF00E2F4 (result) */
+    };
+    cpu_physical_memory_write(0x1F00E200, create_stub,
+                              sizeof create_stub);
+    /* the slot fire (the L26's ride: evt 0x280 at PA 0x0867A050) */
+    uint32_t slot_cur = 0;
+    cpu_physical_memory_read(0x0867A050, &slot_cur, 4);
+    fprintf(stderr, "MMCS-L82RST:   slot evt 0x280 now %08x\n",
+            slot_cur);
+    if (slot_cur == 0x90822e40 || slot_cur == 0xBF00E200) {
+        cpu_physical_memory_write(0x0867A050,
+                                  &(uint32_t){ 0xBF00E200 }, 4);
+        struct mmcs_l16_ent *e = &mmcs_l16_ents[2];
+        e->evt_va = 0x906dd7a4;   /* the parked ROM-class thread
+                                     (the slot context's owner) */
+        e->stub_va = 0xBF00E200;
+        e->evt_code = 0x280;
+        e->slot_pa = 0x0867A050;
+        e->daemon = 1;
+        e->pending = 1;
+        fprintf(stderr, "MMCS-L82RST:   create stub fired (the "
+                "slot 0x280, the tick will call it)\n");
+    } else {
+        fprintf(stderr, "MMCS-L82RST:   slot BUSY (%08x) - not "
+                "fired\n", slot_cur);
+    }
+}
+
 /* S72/static66 §4.2 + the s74 lesson: the probe fires on BOTH
  * park paths (the hard-cap storm bypassed the quiet gate). */
 static void mmcs_l82rst_probe(void)
@@ -2690,6 +2767,7 @@ static void mmcs_l26_scan(void)
             fprintf(stderr, "MMCS-L26: hard cap %u deliveries reached - "
                     "daemon parked\n", mmcs_l26_total);
             mmcs_l82rst_probe();   /* the storm worlds' call too */
+            mmcs_l82rst_stage1();  /* S79: the storm worlds too */
             /* v4b: the DEVDUMP fires on BOTH park paths (the s69
              * lesson: the hard-cap park bypassed the quiet-branch
              * hook — the dump never ran!) */
@@ -2758,6 +2836,7 @@ static void mmcs_l26_scan(void)
                 qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL), mmcs_l26_quiet,
                 mmcs_l26_total);
         mmcs_l82rst_probe();   /* s76 fix: the QUIET branch's call! */
+        mmcs_l82rst_stage1();  /* S79: the stage-1 creation */
         /* MMCS fork (S66/static63): MMCS_DEVDUMP — one-shot dump of
          * the devmgr walk thread's TCB at the quiet park (the frozen
          * register readback the static63 spec asks for). Scans the
