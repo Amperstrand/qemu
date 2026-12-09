@@ -2722,7 +2722,53 @@ static void mmcs_l26_scan(void)
                 }
             }
             if (!hits) {
-                fprintf(stderr, "MMCS-DEVDUMP: no kbase match\n");
+                fprintf(stderr, "MMCS-DEVDUMP: no kbase match — "
+                        "the walker is GONE (the TCB freed/zeroed "
+                        "or the block recycled)\n");
+            }
+            /* v3 (the s67 follow-up): the full census of the
+             * VALID parked TCBs (the live threads at the quiet
+             * park!) — every arena match whose resume pc lands in
+             * the executable class, with its kbase: the world's
+             * parked-thread roster. Plus the d0270000 block's top
+             * words (the walker's residue). */
+            if (getenv("MMCS_DEVDUMP") && getenv("MMCS_DEVDUMP2")) {
+                int n = 0;
+                for (uint32_t o = 0; o + 0x234 <= sizeof darena;
+                     o += 4) {
+                    uint32_t rpc = 0, kb = 0, tmo = 0, lpx = 0;
+                    memcpy(&kb, darena + o + 0x20, 4);
+                    memcpy(&rpc, darena + o + 0xb4, 4);
+                    memcpy(&lpx, darena + o + 0x34, 4);
+                    memcpy(&tmo, darena + o + 0x200, 4);
+                    int pc_ok = (rpc >= 0x90800000
+                                 && rpc < 0x90a00000)
+                        || (rpc >= 0xc0000000 && rpc < 0xc1000000);
+                    int kb_ok = kb >= 0xd0000000 && kb < 0xe0000000;
+                    if (pc_ok && kb_ok && n < 40) {
+                        n++;
+                        fprintf(stderr, "MMCS-DEVDUMP2: parked %d "
+                                "TCB %08x pc %08x kbase %08x lpx "
+                                "%08x tmo %08x\n",
+                                n, 0x90680000 + o, rpc, kb, lpx,
+                                tmo);
+                    }
+                }
+                fprintf(stderr, "MMCS-DEVDUMP2: %d parked threads "
+                        "total\n", n);
+                /* the d027 block's top (the walker's residue) */
+                uint32_t top[8];
+                cpu_physical_memory_read(0x10270000 + 0x1000 * 0x0,
+                                        top, 0);
+                for (int wi = 0; wi < 8; wi++) {
+                    cpu_physical_memory_read(0x1027ff00 + wi * 4,
+                                            &top[wi], 4);
+                }
+                fprintf(stderr, "MMCS-DEVDUMP2: d027ff00..: ");
+                for (int wi = 0; wi < 8; wi++) {
+                    fprintf(stderr, "%08x ", top[wi]);
+                }
+                fprintf(stderr, "\n");
             }
         }
         mmcs_l26_armed = 0;
