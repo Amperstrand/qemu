@@ -1430,8 +1430,18 @@ static void mmcs_l82rst_stage2(void)
             cpu_physical_memory_read(0x0867A050, &slot_cur, 4);
             if (slot_cur == 0x90822e40
                 || slot_cur == 0xBF00E200) {
+                uint8_t stub_img[0x88];
+                memcpy(stub_img, mmcs_l26_stub, 0x88);
+                /* THE S85 LESSON: the L26's own delivery PATCHES
+                 * the stub pool (.Lt +0x6c = the target TCB, .Lm
+                 * +0x68 = the marker cell) — the RAW stub's
+                 * default .Lt (0x906dd000) wakes the WRONG
+                 * thread and T stays BLOCKED! */
+                memcpy(stub_img + 0x6c, &tva, 4);
+                uint32_t mcell = 0x1F00E2F0;
+                memcpy(stub_img + 0x68, &mcell, 4);
                 cpu_physical_memory_write(0x1F00E200,
-                                          mmcs_l26_stub, 0x88);
+                                          stub_img, 0x88);
                 cpu_physical_memory_write(0x0867A050,
                                           &(uint32_t){
                                               0xBF00E200 }, 4);
