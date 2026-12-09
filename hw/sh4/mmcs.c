@@ -2662,19 +2662,45 @@ static void mmcs_l26_scan(void)
          * ssr/r8-r13), the wait cells (+0x14c lpce, +0x34 lpProxy,
          * +0x42 wCount, +0x1f8 lpPend) and the timeout (+0x200). */
         if (getenv("MMCS_DEVDUMP")) {
+            /* v2 (static64 §7): validate every +0x20==kbase match
+             * with the THRD invariants and print the FULL context
+             * incl. the resume head +0xb0/+0xb4/+0xb8 (sp/pc/ssr —
+             * v1's loop bound stopped at +0xac and never read
+             * them; the raw first-match was a false positive whose
+             * zero cells no park path can produce). Validation:
+             * the resume pc (+0xb4) in the executable class and
+             * the lpStart cell (+0x84) in the module/ROM class. */
             static uint8_t darena[0x80000];
             cpu_physical_memory_read(0x10680000, darena,
                                      sizeof darena);
-            for (uint32_t o = 0; o + 0x204 <= sizeof darena;
+            int hits = 0;
+            for (uint32_t o = 0; o + 0x234 <= sizeof darena;
                  o += 4) {
                 uint32_t kb = 0;
                 memcpy(&kb, darena + o + 0x20, 4);
-                if (kb == 0xd0270000) {
-                    uint32_t tva = 0x90680000 + o;
-                    fprintf(stderr, "MMCS-DEVDUMP: devmgr TCB "
-                            "%08x (arena +%x)\n", tva, o);
-                    for (uint32_t wo = 0x60; wo + 0x10 <= 0xB8 + 4;
-                         wo += 0x10) {
+                if (kb != 0xd0270000) {
+                    continue;
+                }
+                uint32_t rpc = 0, rsp = 0, rssr = 0, r4 = 0;
+                memcpy(&rpc, darena + o + 0xb4, 4);
+                memcpy(&rsp, darena + o + 0xb0, 4);
+                memcpy(&rssr, darena + o + 0xb8, 4);
+                memcpy(&r4, darena + o + 0x84, 4);
+                int pc_ok = (rpc >= 0x90800000 && rpc < 0x90a00000)
+                    || (rpc >= 0xc0000000 && rpc < 0xc1000000);
+                int r4_ok = (r4 >= 0x90800000 && r4 < 0x90b00000)
+                    || (r4 >= 0xc0000000 && r4 < 0xc1000000)
+                    || r4 == 0;
+                hits++;
+                fprintf(stderr, "MMCS-DEVDUMP: match %d TCB "
+                        "%08x pc %08x sp %08x ssr %08x r4 %08x "
+                        "%s%s\n",
+                        hits, 0x90680000 + o, rpc, rsp, rssr, r4,
+                        pc_ok ? "PC-VALID" : "pc-bad",
+                        r4_ok ? "" : " r4-bad");
+                if (pc_ok && r4_ok) {
+                    for (uint32_t wo = 0x60;
+                         wo + 0x10 <= 0xB8 + 4; wo += 0x10) {
                         fprintf(stderr, "MMCS-DEVDUMP:   "
                                 "th+%03x %08x %08x %08x %08x\n",
                                 wo,
@@ -2685,15 +2711,18 @@ static void mmcs_l26_scan(void)
                     }
                     fprintf(stderr, "MMCS-DEVDUMP:   +0x14c lpce"
                             " %08x  +0x34 lpx %08x  +0x42 wcnt"
-                            " %08x  +0x1f8 lpend %08x  +0x200 tmo"
-                            " %08x\n",
+                            " %08x  +0x1f8 lpend %08x  +0x1fc "
+                            "pret %08x  +0x200 tmo %08x\n",
                             *(uint32_t *)(darena + o + 0x14c),
                             *(uint32_t *)(darena + o + 0x34),
                             *(uint32_t *)(darena + o + 0x42),
                             *(uint32_t *)(darena + o + 0x1f8),
+                            *(uint32_t *)(darena + o + 0x1fc),
                             *(uint32_t *)(darena + o + 0x200));
-                    break;
                 }
+            }
+            if (!hits) {
+                fprintf(stderr, "MMCS-DEVDUMP: no kbase match\n");
             }
         }
         mmcs_l26_armed = 0;
