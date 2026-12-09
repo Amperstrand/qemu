@@ -1255,6 +1255,8 @@ uint32_t mmcs_l19_cadence_ms = 1000;
 static void mmcs_l26_scan(void);
 static void mmcs_l82rst_probe(void);
 static void mmcs_l82rst_stage1(void);
+static void mmcs_l82rst_stage2(void);
+static uint8_t mmcs_l26_stub[];  /* fwd: defined below (the L26 block) */
 int mmcs_l26_armed;
 int mmcs_l26m_armed;
 uint32_t mmcs_cowfix_lookup(uint32_t va);  /* S73: the COW map (helper.c) */
@@ -1332,6 +1334,107 @@ static void mmcs_l82rst_stage1(void)
         fprintf(stderr, "MMCS-L82RST:   slot BUSY (%08x) - not "
                 "fired\n", slot_cur);
     }
+}
+
+/* S80/static67 v2: MMCS_L82RST=2 — the stage-2a HIJACK (the
+ * parked-waiter mechanism): rewrite a parked orphan T's saved
+ * context (pc=STUB-A, pr=0, sp=a clean high frame), then deliver
+ * the PROVEN L26 wake on T. T then runs STUB-A in its OWN 64KB
+ * stack — the LEGAL kernel-API context — which calls
+ * CreateKernelThread(STUB-B,0,1,0) (vendor code, all cells
+ * hand-off) and returns into the clean-event loop. STUB-B (the
+ * new thread) writes the B-marker. ORACLE: the A-marker at PA
+ * 0x1F00E2F8, the handle at 0x1F00E2F4, the B-marker at
+ * 0x1F00E2FC. Stub bytes verified against the ROM's own
+ * disassembler (02 21 = mov.l r0,@r1, the capstone SH backend
+ * misdecodes this group as stc — the S80 lesson). */
+static void mmcs_l82rst_stage2(void)
+{
+    static int fired;
+    const char *rst = getenv("MMCS_L82RST");
+    if (!rst || strcmp(rst, "2") || fired) {
+        return;
+    }
+    fired = 1;
+    fprintf(stderr, "MMCS-L82RST: stage-2a (the parked-waiter "
+            "hijack: the legal kernel-API context)\n");
+    /* the stubs: STUB-A (the create) at the KILLSTK +0x200,
+     * STUB-B (the marker start fn) at the +0x400 */
+    static const uint8_t stub_a[] = {
+        0x07,0xD4,0x00,0xE5,0x07,0xD6,0x00,0xE7,
+        0x07,0xD3,0x0B,0x43,0x09,0x00,
+        0x07,0xD1,0x02,0x21,
+        0x07,0xD2,0x07,0xD0,0x02,0x22,
+        0x0B,0x00,0x09,0x00,0x09,0x00,
+        0x00,0xE6,0x00,0xBF,   /* r4: STUB-B VA 0xBF00E600 */
+        0x01,0x00,0x00,0x00,   /* r6: prio 1 */
+        0x80,0xBC,0x83,0x90,   /* r3: CreateKernelThread */
+        0xF4,0xE2,0x00,0xBF,   /* r1: the handle cell */
+        0xF8,0xE2,0x00,0xBF,   /* r2: the A-marker cell */
+        0x42,0x54,0x32,0x41,   /* r0: the magic "A2TB" */
+    };
+    static const uint8_t stub_b[] = {
+        0x02,0xD1,0x03,0xD0,0x02,0x01,0x0B,0x00,0x09,0x00,0x09,0x00,
+        0xFC,0xE2,0x00,0xBF,   /* r1: the B-marker cell */
+        0x43,0x54,0x32,0x42,   /* r0: the magic "B2TC" */
+    };
+    cpu_physical_memory_write(0x1F00E400, stub_a, sizeof stub_a);
+    cpu_physical_memory_write(0x1F00E600, stub_b, sizeof stub_b);
+    /* the hijack: the parked orphan T (the L26's known target
+     * class — the 906dd7a4 thread, the ROM-start waiter) */
+    static uint8_t arena[0x80000];
+    cpu_physical_memory_read(0x10680000, arena, sizeof arena);
+    for (uint32_t o = 0; o + 0x234 <= sizeof arena; o += 4) {
+        uint32_t kb = 0, st16 = 0, ctxpc = 0;
+        memcpy(&kb, arena + o + 0x20, 4);
+        memcpy(&st16, arena + o + 0xc, 4);
+        memcpy(&ctxpc, arena + o + 0xb4, 4);
+        if (kb >= 0xd0000000 && kb < 0xe0000000
+            && (st16 & 3) == 2
+            && (ctxpc == 0x90837cf6 || ctxpc == 0)) {
+            uint32_t tva = 0x90680000 + o;
+            uint32_t pa = 0x10680000 + o;
+            /* the four-cell rewrite: pc=STUB-A, pr=0, sp=the
+             * clean high frame, r0(param)=0 */
+            uint32_t newpc = 0xBF00E400, newpr = 0,
+                newsp = (kb + 0xE000) & 0xfffffff0, newr0 = 0;
+            cpu_physical_memory_write(pa + 0xb4, &newpc, 4);
+            cpu_physical_memory_write(pa + 0x64, &newpr, 4);
+            cpu_physical_memory_write(pa + 0xb0, &newsp, 4);
+            cpu_physical_memory_write(pa + 0x88, &newr0, 4);
+            fprintf(stderr, "MMCS-L82RST:   hijacked TCB %08x "
+                    "(kbase %08x, ctxpc %08x) pc->%08x sp->%08x"
+                    "\n", tva, kb, ctxpc, newpc, newsp);
+            /* the delivery: the L26 wake (the MakeRun stub + the
+             * slot fire) — T resumes INTO the STUB-A */
+            uint32_t slot_cur = 0;
+            cpu_physical_memory_read(0x0867A050, &slot_cur, 4);
+            if (slot_cur == 0x90822e40
+                || slot_cur == 0xBF00E200) {
+                cpu_physical_memory_write(0x1F00E200,
+                                          mmcs_l26_stub, 0x88);
+                cpu_physical_memory_write(0x0867A050,
+                                          &(uint32_t){
+                                              0xBF00E200 }, 4);
+                struct mmcs_l16_ent *e = &mmcs_l16_ents[2];
+                e->evt_va = tva;
+                e->stub_va = 0xBF00E200;
+                e->evt_code = 0x280;
+                e->slot_pa = 0x0867A050;
+                e->daemon = 1;
+                e->pending = 1;
+                fprintf(stderr, "MMCS-L82RST:   the L26 wake "
+                        "fired on T (the slot 0x280)\n");
+            } else {
+                fprintf(stderr, "MMCS-L82RST:   slot busy "
+                        "(%08x) — the wake not fired\n",
+                        slot_cur);
+            }
+            return;
+        }
+    }
+    fprintf(stderr, "MMCS-L82RST:   no parked orphan found "
+            "for the hijack\n");
 }
 
 /* S72/static66 §4.2 + the s74 lesson: the probe fires on BOTH
@@ -2768,6 +2871,7 @@ static void mmcs_l26_scan(void)
                     "daemon parked\n", mmcs_l26_total);
             mmcs_l82rst_probe();   /* the storm worlds' call too */
             mmcs_l82rst_stage1();  /* S79: the storm worlds too */
+            mmcs_l82rst_stage2();  /* S80: the storm worlds too */
             /* v4b: the DEVDUMP fires on BOTH park paths (the s69
              * lesson: the hard-cap park bypassed the quiet-branch
              * hook — the dump never ran!) */
@@ -2837,6 +2941,7 @@ static void mmcs_l26_scan(void)
                 mmcs_l26_total);
         mmcs_l82rst_probe();   /* s76 fix: the QUIET branch's call! */
         mmcs_l82rst_stage1();  /* S79: the stage-1 creation */
+        mmcs_l82rst_stage2();  /* S80: the stage-2a hijack */
         /* MMCS fork (S66/static63): MMCS_DEVDUMP — one-shot dump of
          * the devmgr walk thread's TCB at the quiet park (the frozen
          * register readback the static63 spec asks for). Scans the
