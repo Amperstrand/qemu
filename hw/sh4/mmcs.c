@@ -1385,13 +1385,22 @@ static void mmcs_l82rst_stage2(void)
     static uint8_t arena[0x80000];
     cpu_physical_memory_read(0x10680000, arena, sizeof arena);
     for (uint32_t o = 0; o + 0x234 <= sizeof arena; o += 4) {
-        uint32_t kb = 0, st16 = 0, ctxpc = 0;
+        uint32_t kb = 0, st16 = 0, ctxpc = 0, r4 = 0;
         memcpy(&kb, arena + o + 0x20, 4);
         memcpy(&st16, arena + o + 0xc, 4);
         memcpy(&ctxpc, arena + o + 0xb4, 4);
-        if (kb >= 0xd0000000 && kb < 0xe0000000
+        memcpy(&r4, arena + o + 0x84, 4);
+        /* S80's lesson: the garbage TCB (the kbase d00409d2!)
+         * — the REAL parked waiter needs: the 4KB-ALIGNED kbase
+         * in the D-window, the BLOCKED state, the DoWait park
+         * signature (ctxpc 0x90837cf6!), and the lpStart cell
+         * in the executable class (the THRD invariant!). */
+        if ((kb & 0xfff) == 0
+            && kb >= 0xd0000000 && kb < 0xe0000000
             && (st16 & 3) == 2
-            && (ctxpc == 0x90837cf6 || ctxpc == 0)) {
+            && ctxpc == 0x90837cf6
+            && ((r4 >= 0x90800000 && r4 < 0x90b00000)
+                || (r4 >= 0xc0000000 && r4 < 0xc1000000))) {
             uint32_t tva = 0x90680000 + o;
             uint32_t pa = 0x10680000 + o;
             /* the four-cell rewrite: pc=STUB-A, pr=0, sp=the
