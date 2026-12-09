@@ -1263,6 +1263,8 @@ static void mmcs_l82rst_probe(void)
 {
     const char *rst = getenv("MMCS_L82RST");
     static int probed;
+    fprintf(stderr, "MMCS-L82RST: probe called (rst=%s probed=%d)\n",
+            rst ? rst : "(null)", probed);
     if (!rst || strcmp(rst, "probe") || probed) {
         return;
     }
