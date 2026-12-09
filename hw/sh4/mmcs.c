@@ -1284,13 +1284,25 @@ static void mmcs_l82rst_probe(void)
         v = 0;
         CPUState *pcs = first_cpu;
         uint32_t cpa = mmcs_cowfix_lookup(pr[i].va);
+        int rc = -1;
         if (cpa) {
             cpu_physical_memory_read(cpa + (pr[i].va & 0xfff), &v, 4);
+            rc = 0;
         } else if (pcs) {
-            cpu_memory_rw_debug(pcs, pr[i].va, (void *)&v, 4, 0);
+            rc = cpu_memory_rw_debug(pcs, pr[i].va, (void *)&v, 4, 0);
         }
-        fprintf(stderr, "MMCS-L82RST:   %-16s [%08x] = %08x\n",
-                pr[i].n, pr[i].va, v);
+        fprintf(stderr, "MMCS-L82RST:   %-16s [%08x] = %08x "
+                "(cpa %08x rc %d)\n",
+                pr[i].n, pr[i].va, v, cpa, rc);
+    }
+    /* the discrimination: the module's CODE read (the translation
+     * test — the entry's first word at 0xc01d2314!) */
+    if (first_cpu) {
+        uint32_t cw = 0;
+        int crc = cpu_memory_rw_debug(first_cpu, 0xc01d2314,
+                                      (void *)&cw, 4, 0);
+        fprintf(stderr, "MMCS-L82RST:   code[0xc01d2314] = %08x "
+                "(rc %d)\n", cw, crc);
     }
     uint32_t pth = 0, kb = 0;
     cpu_physical_memory_read(0x08679894, &pth, 4);
