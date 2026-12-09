@@ -2632,6 +2632,42 @@ static void mmcs_l26_scan(void)
         if (mmcs_l26_armed) {
             fprintf(stderr, "MMCS-L26: hard cap %u deliveries reached - "
                     "daemon parked\n", mmcs_l26_total);
+            /* v4b: the DEVDUMP fires on BOTH park paths (the s69
+             * lesson: the hard-cap park bypassed the quiet-branch
+             * hook — the dump never ran!) */
+            if (getenv("MMCS_DEVDUMP")) {
+                static uint8_t harena[0x100000];
+                static int hdumped;
+                if (!hdumped) {
+                    hdumped = 1;
+                    cpu_physical_memory_read(0x10680000, harena,
+                                             sizeof harena);
+                    int hn = 0;
+                    for (uint32_t o = 0; o + 0x234 <= sizeof harena;
+                         o += 4) {
+                        uint32_t kb = 0, rpc = 0;
+                        memcpy(&kb, harena + o + 0x20, 4);
+                        memcpy(&rpc, harena + o + 0xb4, 4);
+                        if (kb == 0xd0270000) {
+                            hn++;
+                            fprintf(stderr, "MMCS-DEVDUMP: "
+                                    "WALKER match %d at %08x pc "
+                                    "%08x %s\n", hn,
+                                    0x90680000 + o, rpc,
+                                    ((rpc >= 0x90800000
+                                      && rpc < 0x90a00000)
+                                     || (rpc >= 0xc0000000
+                                         && rpc < 0xc1000000))
+                                    ? "PC-VALID" : "pc-bad");
+                        }
+                    }
+                    if (!hn) {
+                        fprintf(stderr, "MMCS-DEVDUMP: no WALKER "
+                                "match in the 1MB window "
+                                "(hard-cap park)\n");
+                    }
+                }
+            }
             mmcs_l26_armed = 0;
         }
         return;
