@@ -2677,7 +2677,7 @@ static void mmcs_l26_scan(void)
         if (mmcs_l26_armed) {
             fprintf(stderr, "MMCS-L26: hard cap %u deliveries reached - "
                     "daemon parked\n", mmcs_l26_total);
-            mmcs_l82rst_probe();
+            mmcs_l82rst_probe();   /* the storm worlds' call too */
             /* v4b: the DEVDUMP fires on BOTH park paths (the s69
              * lesson: the hard-cap park bypassed the quiet-branch
              * hook — the dump never ran!) */
@@ -2690,7 +2690,6 @@ static void mmcs_l26_scan(void)
          * walker died in!), the pCurTh's kbase (the walker must
          * NOT be the running thread), the stack-cache head (the
          * walker's d027 block cached?). */
-        mmcs_l82rst_probe();
         if (getenv("MMCS_DEVDUMP")) {
                 static uint8_t harena[0x100000];
                 static int hdumped;
@@ -2746,6 +2745,7 @@ static void mmcs_l26_scan(void)
                 "daemon parked at %u deliveries\n",
                 qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL), mmcs_l26_quiet,
                 mmcs_l26_total);
+        mmcs_l82rst_probe();   /* s76 fix: the QUIET branch's call! */
         /* MMCS fork (S66/static63): MMCS_DEVDUMP — one-shot dump of
          * the devmgr walk thread's TCB at the quiet park (the frozen
          * register readback the static63 spec asks for). Scans the
