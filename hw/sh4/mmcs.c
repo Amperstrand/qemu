@@ -1349,6 +1349,9 @@ static void mmcs_l82rst_stage1(void)
  * 0x1F00E2FC. Stub bytes verified against the ROM's own
  * disassembler (02 21 = mov.l r0,@r1, the capstone SH backend
  * misdecodes this group as stc — the S80 lesson). */
+static void mmcs_l82rst_hijack_phase2(void *unused);
+static void mmcs_l82rst_verify(void);
+static uint32_t l82_h_pa, l82_h_pc, l82_h_pr, l82_h_sp, l82_h_r0;
 static void mmcs_l82rst_stage2(void)
 {
     static int fired;   /* the DELIVERY landed (not the attempt!) */
@@ -1380,8 +1383,10 @@ static void mmcs_l82rst_stage2(void)
     };
     cpu_physical_memory_write(0x1F00E400, stub_a, sizeof stub_a);
     cpu_physical_memory_write(0x1F00E600, stub_b, sizeof stub_b);
-    /* the hijack: the parked orphan T (the L26's known target
-     * class — the 906dd7a4 thread, the ROM-start waiter) */
+    /* the hijack (S87's TWO-PHASE: the wake FIRST on the normal
+     * state — the S86 lesson: the pc rewrite BEFORE the wake made
+     * T inconsistent for the MakeRun (the stub stalled at the
+     * marker 1, T stayed BLOCKED!) — then the +500ms rewrite!) */
     static uint8_t arena[0x80000];
     cpu_physical_memory_read(0x10680000, arena, sizeof arena);
     for (uint32_t o = 0; o + 0x234 <= sizeof arena; o += 4) {
@@ -1403,14 +1408,12 @@ static void mmcs_l82rst_stage2(void)
                 || (r4 >= 0xc0000000 && r4 < 0xc1000000))) {
             uint32_t tva = 0x90680000 + o;
             uint32_t pa = 0x10680000 + o;
-            /* the four-cell rewrite: pc=STUB-A, pr=0, sp=the
-             * clean high frame, r0(param)=0 */
-            uint32_t newpc = 0xBF00E400, newpr = 0,
-                newsp = (kb + 0xE000) & 0xfffffff0, newr0 = 0;
-            cpu_physical_memory_write(pa + 0xb4, &newpc, 4);
-            cpu_physical_memory_write(pa + 0x64, &newpr, 4);
-            cpu_physical_memory_write(pa + 0xb0, &newsp, 4);
-            cpu_physical_memory_write(pa + 0x88, &newr0, 4);
+            /* PHASE 2's data (the rewrite AFTER the wake lands) */
+            l82_h_pa = pa;
+            l82_h_pc = 0xBF00E400;
+            l82_h_pr = 0;
+            l82_h_sp = (kb + 0xE000) & 0xfffffff0;
+            l82_h_r0 = 0;
             fired = 1;   /* the delivery landed — stop scanning */
             /* the verify rides a +3s timer (the L26's re-arm
              * never comes in the quiet world!) */
@@ -1421,9 +1424,10 @@ static void mmcs_l82rst_stage2(void)
                 timer_mod(vt, qemu_clock_get_ms(
                     QEMU_CLOCK_VIRTUAL) + 3000);
             }
-            fprintf(stderr, "MMCS-L82RST:   hijacked TCB %08x "
-                    "(kbase %08x, ctxpc %08x) pc->%08x sp->%08x"
-                    "\n", tva, kb, ctxpc, newpc, newsp);
+            fprintf(stderr, "MMCS-L82RST:   target TCB %08x "
+                    "(kbase %08x, ctxpc %08x) — phase-1 wake, "
+                    "phase-2 rewrite (pc %08x sp %08x)\n",
+                    tva, kb, ctxpc, l82_h_pc, l82_h_sp);
             /* the delivery: the L26 wake (the MakeRun stub + the
              * slot fire) — T resumes INTO the STUB-A */
             uint32_t slot_cur = 0;
@@ -1454,6 +1458,13 @@ static void mmcs_l82rst_stage2(void)
                 e->pending = 1;
                 fprintf(stderr, "MMCS-L82RST:   the L26 wake "
                         "fired on T (the slot 0x280)\n");
+                /* PHASE 2: the +500ms pc rewrite (the wake's
+                 * settle first!) */
+                QEMUTimer *pt = timer_new_ms(
+                    QEMU_CLOCK_VIRTUAL, mmcs_l82rst_hijack_phase2,
+                    NULL);
+                timer_mod(pt, qemu_clock_get_ms(
+                    QEMU_CLOCK_VIRTUAL) + 500);
             } else {
                 fprintf(stderr, "MMCS-L82RST:   slot busy "
                         "(%08x) — the wake not fired\n",
@@ -1469,10 +1480,23 @@ static void mmcs_l82rst_stage2(void)
 /* S81: the stage-2's readback — the post-delivery state (the
  * marker cells + the hijacked T's state) checked at the L32's
  * quiet park (the delivery had ~seconds to land). */
-static void mmcs_l82rst_verify(void);
+
 static void mmcs_l82rst_verify_timer(void *unused)
 {
     mmcs_l82rst_verify();
+}
+static void mmcs_l82rst_hijack_phase2(void *unused)
+{
+    if (!l82_h_pa) {
+        return;
+    }
+    cpu_physical_memory_write(l82_h_pa + 0xb4, &l82_h_pc, 4);
+    cpu_physical_memory_write(l82_h_pa + 0x64, &l82_h_pr, 4);
+    cpu_physical_memory_write(l82_h_pa + 0xb0, &l82_h_sp, 4);
+    cpu_physical_memory_write(l82_h_pa + 0x88, &l82_h_r0, 4);
+    fprintf(stderr, "MMCS-L82RST:   PHASE-2 rewrite (pc %08x sp "
+            "%08x) — the wake settled first\n", l82_h_pc,
+            l82_h_sp);
 }
 static void mmcs_l82rst_verify(void)
 {
