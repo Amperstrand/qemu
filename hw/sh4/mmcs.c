@@ -2656,7 +2656,7 @@ static void mmcs_l26_scan(void)
                         { 0x90c0a768 + 0x580 - 0x580, 0 }, /* placeholder */
                     };
                     (void)cells;
-                    uint32_t pa, v;
+                    uint32_t v;
                     struct { uint32_t va; const char *n; } pr[] = {
                         { 0xc01dd240, "g_BootPhase" },
                         { 0xc01dd2b0, "v_NextDeviceNum" },
@@ -2667,9 +2667,18 @@ static void mmcs_l26_scan(void)
                         { 0xc01dd2f0, "list4" },
                     };
                     for (unsigned i = 0; i < 7; i++) {
-                        pa = pr[i].va & 0x1fffffff;
                         v = 0;
-                        cpu_physical_memory_read(pa, &v, 4);
+                        /* the devmgr data lives at the MMU-mapped
+                         * 0xc01d0000-class (the U0/P3 window!) —
+                         * the &0x1fffffff mask is WRONG there (the
+                         * s72 lesson: all-zero reads!); go through
+                         * the CPU's debug path (the full
+                         * translation incl. the TLB) */
+                        CPUState *pcs = first_cpu;
+                        if (pcs) {
+                            cpu_memory_rw_debug(pcs, pr[i].va,
+                                                (void *)&v, 4, 0);
+                        }
                         fprintf(stderr, "MMCS-L82RST:   %-16s "
                                 "[%08x] = %08x\n", pr[i].n,
                                 pr[i].va, v);
