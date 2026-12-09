@@ -1446,6 +1446,30 @@ static void mmcs_l82rst_stage2(void)
             "for the hijack\n");
 }
 
+/* S81: the stage-2's readback — the post-delivery state (the
+ * marker cells + the hijacked T's state) checked at the L32's
+ * quiet park (the delivery had ~seconds to land). */
+static void mmcs_l82rst_verify(void)
+{
+    static int done;
+    const char *rst = getenv("MMCS_L82RST");
+    if (!rst || strcmp(rst, "2") || done) {
+        return;
+    }
+    done = 1;
+    uint32_t h = 0, ma = 0, mb = 0;
+    cpu_physical_memory_read(0x1F00E2F4, &h, 4);
+    cpu_physical_memory_read(0x1F00E2F8, &ma, 4);
+    cpu_physical_memory_read(0x1F00E2FC, &mb, 4);
+    fprintf(stderr, "MMCS-L82RST: verify — handle %08x A-marker "
+            "%08x B-marker %08x\n", h, ma, mb);
+    /* T's state: the TCB 906a4718's st16 */
+    uint32_t st16 = 0;
+    cpu_physical_memory_read(0x10680000 + (0x906a4718 - 0x90680000)
+                             + 0xc, &st16, 4);
+    fprintf(stderr, "MMCS-L82RST:   T 906a4718 st16 %08x\n", st16);
+}
+
 /* S72/static66 §4.2 + the s74 lesson: the probe fires on BOTH
  * park paths (the hard-cap storm bypassed the quiet gate). */
 static void mmcs_l82rst_probe(void)
@@ -2939,6 +2963,7 @@ static void mmcs_l26_scan(void)
         mmcs_l26_quiet = 0;
         if (!mmcs_l26_armed) {
             mmcs_l26_armed = 1;
+            mmcs_l82rst_verify();
             fprintf(stderr, "MMCS-L26: t=%" PRId64 "ms movement while "
                     "parked - re-armed (%u deliveries used)\n",
                     qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL), mmcs_l26_total);
