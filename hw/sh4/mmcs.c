@@ -1255,6 +1255,7 @@ uint32_t mmcs_l19_cadence_ms = 1000;
 static void mmcs_l26_scan(void);
 int mmcs_l26_armed;
 int mmcs_l26m_armed;
+uint32_t mmcs_cowfix_lookup(uint32_t va);  /* S73: the COW map (helper.c) */
 /* S284/static58 F1: the lpce-transfer completion knob (MMCS_L26CE) */
 static int mmcs_l26ce_armed(void)
 {
@@ -2675,7 +2676,12 @@ static void mmcs_l26_scan(void)
                          * the CPU's debug path (the full
                          * translation incl. the TLB) */
                         CPUState *pcs = first_cpu;
-                        if (pcs) {
+                        uint32_t cpa = mmcs_cowfix_lookup(pr[i].va);
+                        if (cpa) {
+                            cpu_physical_memory_read(
+                                cpa + (pr[i].va & 0xfff),
+                                &v, 4);
+                        } else if (pcs) {
                             cpu_memory_rw_debug(pcs, pr[i].va,
                                                 (void *)&v, 4, 0);
                         }

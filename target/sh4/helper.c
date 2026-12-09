@@ -149,6 +149,20 @@ struct mmcs_cowfix_ent { uint32_t va, pa; };
 static struct mmcs_cowfix_ent mmcs_cowfix_map[512];
 static int mmcs_cowfix_nmap;
 static uint32_t mmcs_cowfix_next = 0x10710000;
+/* S73: the COW map lookup (the L82RST probe's module-data reads:
+ * the devmgr .data pages COW'd to the private pool — the map
+ * holds the VA->PA pairs the TLB no longer carries once the
+ * owning thread died!) */
+uint32_t mmcs_cowfix_lookup(uint32_t va);
+uint32_t mmcs_cowfix_lookup(uint32_t va)
+{
+    for (int i = 0; i < mmcs_cowfix_nmap; i++) {
+        if ((mmcs_cowfix_map[i].va & ~0xfff) == (va & ~0xfff)) {
+            return mmcs_cowfix_map[i].pa;
+        }
+    }
+    return 0;
+}
 
 /* MMCS fork (L32): va->pa lookup over the FILEVIEW dedup table, for
  * the hw-side wake daemons that must read a parked thread's stack
