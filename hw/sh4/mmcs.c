@@ -1253,9 +1253,51 @@ int mmcs_l19_armed;
 uint32_t mmcs_l19_cadence_ms = 1000;
 /* L26: the DoWait-orphan wake daemon (full block + decode below) */
 static void mmcs_l26_scan(void);
+static void mmcs_l82rst_probe(void);
 int mmcs_l26_armed;
 int mmcs_l26m_armed;
 uint32_t mmcs_cowfix_lookup(uint32_t va);  /* S73: the COW map (helper.c) */
+/* S72/static66 §4.2 + the s74 lesson: the probe fires on BOTH
+ * park paths (the hard-cap storm bypassed the quiet gate). */
+static void mmcs_l82rst_probe(void)
+{
+    const char *rst = getenv("MMCS_L82RST");
+    static int probed;
+    if (!rst || strcmp(rst, "probe") || probed) {
+        return;
+    }
+    probed = 1;
+    fprintf(stderr, "MMCS-L82RST: probe (the pre-flight readbacks)\n");
+    uint32_t v;
+    struct { uint32_t va; const char *n; } pr[] = {
+        { 0xc01dd240, "g_BootPhase" },
+        { 0xc01dd2b0, "v_NextDeviceNum" },
+        { 0xc01dd2c8, "g_hCleanEvt" },
+        { 0xc01dd2d0, "g_DevChain" },
+        { 0xc01dd2c0, "g_ActivatingDevs" },
+        { 0xc01dd2e0, "g_CandidateDevs" },
+        { 0xc01dd2f0, "list4" },
+    };
+    for (unsigned i = 0; i < 7; i++) {
+        v = 0;
+        CPUState *pcs = first_cpu;
+        uint32_t cpa = mmcs_cowfix_lookup(pr[i].va);
+        if (cpa) {
+            cpu_physical_memory_read(cpa + (pr[i].va & 0xfff), &v, 4);
+        } else if (pcs) {
+            cpu_memory_rw_debug(pcs, pr[i].va, (void *)&v, 4, 0);
+        }
+        fprintf(stderr, "MMCS-L82RST:   %-16s [%08x] = %08x\n",
+                pr[i].n, pr[i].va, v);
+    }
+    uint32_t pth = 0, kb = 0;
+    cpu_physical_memory_read(0x08679894, &pth, 4);
+    if (pth >= 0x90600000 && pth < 0x90800000) {
+        cpu_physical_memory_read((pth & 0x1fffffff) + 0x20, &kb, 4);
+    }
+    fprintf(stderr, "MMCS-L82RST:   pCurTh %08x kbase %08x%s\n",
+            pth, kb, kb == 0xd0270000 ? " (THE WALKER RUNS!)" : "");
+}
 /* S284/static58 F1: the lpce-transfer completion knob (MMCS_L26CE) */
 static int mmcs_l26ce_armed(void)
 {
@@ -2633,6 +2675,7 @@ static void mmcs_l26_scan(void)
         if (mmcs_l26_armed) {
             fprintf(stderr, "MMCS-L26: hard cap %u deliveries reached - "
                     "daemon parked\n", mmcs_l26_total);
+            mmcs_l82rst_probe();
             /* v4b: the DEVDUMP fires on BOTH park paths (the s69
              * lesson: the hard-cap park bypassed the quiet-branch
              * hook — the dump never ran!) */
@@ -2645,63 +2688,7 @@ static void mmcs_l26_scan(void)
          * walker died in!), the pCurTh's kbase (the walker must
          * NOT be the running thread), the stack-cache head (the
          * walker's d027 block cached?). */
-        {
-            const char *rst = getenv("MMCS_L82RST");
-            if (rst && !strcmp(rst, "probe")) {
-                static int probed;
-                if (!probed) {
-                    probed = 1;
-                    fprintf(stderr, "MMCS-L82RST: probe (the "
-                            "pre-flight readbacks)\n");
-                    uint32_t cells[][2] = {
-                        { 0x90c0a768 + 0x580 - 0x580, 0 }, /* placeholder */
-                    };
-                    (void)cells;
-                    uint32_t v;
-                    struct { uint32_t va; const char *n; } pr[] = {
-                        { 0xc01dd240, "g_BootPhase" },
-                        { 0xc01dd2b0, "v_NextDeviceNum" },
-                        { 0xc01dd2c8, "g_hCleanEvt" },
-                        { 0xc01dd2d0, "g_DevChain" },
-                        { 0xc01dd2c0, "g_ActivatingDevs" },
-                        { 0xc01dd2e0, "g_CandidateDevs" },
-                        { 0xc01dd2f0, "list4" },
-                    };
-                    for (unsigned i = 0; i < 7; i++) {
-                        v = 0;
-                        /* the devmgr data lives at the MMU-mapped
-                         * 0xc01d0000-class (the U0/P3 window!) —
-                         * the &0x1fffffff mask is WRONG there (the
-                         * s72 lesson: all-zero reads!); go through
-                         * the CPU's debug path (the full
-                         * translation incl. the TLB) */
-                        CPUState *pcs = first_cpu;
-                        uint32_t cpa = mmcs_cowfix_lookup(pr[i].va);
-                        if (cpa) {
-                            cpu_physical_memory_read(
-                                cpa + (pr[i].va & 0xfff),
-                                &v, 4);
-                        } else if (pcs) {
-                            cpu_memory_rw_debug(pcs, pr[i].va,
-                                                (void *)&v, 4, 0);
-                        }
-                        fprintf(stderr, "MMCS-L82RST:   %-16s "
-                                "[%08x] = %08x\n", pr[i].n,
-                                pr[i].va, v);
-                    }
-                    uint32_t pth = 0, kb = 0;
-                    cpu_physical_memory_read(0x08679894, &pth, 4);
-                    if (pth >= 0x90600000 && pth < 0x90800000) {
-                        cpu_physical_memory_read(
-                            (pth & 0x1fffffff) + 0x20, &kb, 4);
-                    }
-                    fprintf(stderr, "MMCS-L82RST:   pCurTh %08x "
-                            "kbase %08x%s\n", pth, kb,
-                            kb == 0xd0270000
-                            ? " (THE WALKER RUNS!)" : "");
-                }
-            }
-        }
+        mmcs_l82rst_probe();
         if (getenv("MMCS_DEVDUMP")) {
                 static uint8_t harena[0x100000];
                 static int hdumped;
