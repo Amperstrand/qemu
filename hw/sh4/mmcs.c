@@ -1482,12 +1482,16 @@ static void mmcs_l82rst_verify(void)
         return;
     }
     done = 1;
-    uint32_t h = 0, ma = 0, mb = 0;
+    uint32_t h = 0, ma = 0, mb = 0, sm = 0;
     cpu_physical_memory_read(0x1F00E2F4, &h, 4);
     cpu_physical_memory_read(0x1F00E2F8, &ma, 4);
     cpu_physical_memory_read(0x1F00E2FC, &mb, 4);
+    /* the stub's own marker cell (.Lm = 0x1F00E2F0): the L26
+     * stub writes its stage markers (1-5) here — the stub's
+     * execution proof! */
+    cpu_physical_memory_read(0x1F00E2F0, &sm, 4);
     fprintf(stderr, "MMCS-L82RST: verify — handle %08x A-marker "
-            "%08x B-marker %08x\n", h, ma, mb);
+            "%08x B-marker %08x stub-marker %08x\n", h, ma, mb, sm);
     /* T's state: the TCB 906a4718's st16 */
     uint32_t st16 = 0;
     cpu_physical_memory_read(0x10680000 + (0x906a4718 - 0x90680000)
