@@ -9373,6 +9373,30 @@ static void mmcs_init(MachineState *machine)
             cpu_physical_memory_write(slot_pa, &safe, 4);
             fprintf(stderr, "MMCS: LOCALEFIX sentinel slot patched\n");
         }
+        /* MMCS_L85NS=1 (L83/S237): the kernel debug-notify discard stub
+         * at VA 0x908229a4 loads r7 := 0xff000000 (the literal at pool
+         * 0x908229ac), writes the event value to the void, and RETURNS
+         * WITH r7 CLOBBERED. The SH4 ABI makes r7 caller-saved, but the
+         * vendor caller chain (FUN_90837244's debug-notify path) assumes
+         * it preserved; the leaked 0xff000000 rides the kernel until the
+         * trap/switch exposes it at the alternate-return retry loop
+         * (0x90822d80: the [r7+0xC] deref on the unmapped = the eternal
+         * retry = the terminal spin; L83 PARTS 40-42: the live causal
+         * chain + the A/B proof — the stock 6421B spin terminal vs the
+         * patched 5219B sub-CPU-protocol trajectory). Fix: neutralize
+         * the stub (rts; nop; nop; nop, big-endian halfwords) — the
+         * debug events were discarded anyway; the r7 never clobbered. */
+        if (getenv("MMCS_L85NS")) {
+            static const uint8_t l85ns_patch[8] = {
+                0x00, 0x0B,   /* rts             */
+                0x00, 0x09,   /* nop (delay slot) */
+                0x00, 0x09, 0x00, 0x09,
+            };
+            hwaddr stub_pa = 0x108229A4; /* flash base + 0x229a4 */
+            cpu_physical_memory_write(stub_pa, l85ns_patch, 8);
+            fprintf(stderr, "MMCS: L85NS debug-notify stub neutralized "
+                    "(the r7 leak removed)\n");
+        }
         g_free(buf);
         g_free(fn);
         /* neutralize all shipped jsr-to-negative-pool sites in the image
