@@ -56,6 +56,7 @@ void mmcs_handoff_arm(SuperHCPU *cpu)
  * default off. */
 SuperHCPU *mmcs_handoff_cpu;
 int mmcs_handoff_hits;
+int mmcs_handoff_seen;       /* every in-window sample since the arm (the fallback) */
 int mmcs_handoff_fired;
 
 /* S159: the L26 P1 servant-alias hook (target/sh4/helper.c) claims
@@ -146,10 +147,11 @@ static void mmcs_handoff_launch(CPUState *cs, run_on_cpu_data data)
     cpu_physical_memory_write(0x001C000, &nine, 2);
     cpu_physical_memory_write(0x001C002, &nine, 2);
     fprintf(stderr, "MMCS: HANDOFF seam — loader scan concluded (park pc "
-            "%08x, %d poll hits); driving the loader's own launcher "
+            "%08x, %d poll hits, %d seen); driving the loader's own launcher "
             "0x88935590(r4=%08x): serial ' <Launch> 0x%x' + trampoline "
             "0x88935be8 jmp; SDRAM residue left in place\n",
-            env->pc, mmcs_handoff_hits, MMCS_ENTRY, MMCS_ENTRY);
+            env->pc, mmcs_handoff_hits, mmcs_handoff_seen, MMCS_ENTRY,
+            MMCS_ENTRY);
     /* r4 is a BANKED register (r0-r7, SR.RB=1 in the loader: gregs index
      * XOR 0x10 per target/sh4/translate.c REG(x); the bank bit comes from
      * env->sr, not env->flags) — the launcher moves it to r8 (unbanked)
@@ -164,6 +166,28 @@ static void mmcs_handoff_launch(CPUState *cs, run_on_cpu_data data)
 
 void mmcs_handoff_poll(void *opaque)
 {
+    /* THE FALLBACK (2026-12-22, S299; MMCS_HANDOFF_FALLBACK=N, default off):
+     * the strict debounce needs EIGHT CONSECUTIVE in-window samples. With
+     * the tick chain started early (MMCS_TICK_DELAY=8000 under icount: the
+     * the first 0x440 injections land while the loader is still in its
+     * park) eight in-window samples never line up and the OS is never
+     * launched: three exact-stop sweeps that night ended in the loader's
+     * disc-error park with no seam line at all. Their block census puts
+     * the three hottest park blocks at only about a fifth of the last
+     * 60 000 -- the loop spends most of its time in the HALFCHECK print
+     * path just outside the windows -- which is the inferred reason the
+     * consecutive count keeps resetting. The fallback counts every
+     * in-window sample since the arm (never reset) and fires at the Nth;
+     * in a world where the strict rule fires first the count is still
+     * below N, so that world is unchanged. N <= 0 keeps the old behaviour
+     * exactly. */
+    static int fallback = -1;
+
+    if (fallback < 0) {
+        const char *v = getenv("MMCS_HANDOFF_FALLBACK");
+
+        fallback = (v && *v) ? atoi(v) : 0;
+    }
     if (mmcs_handoff_fired || !mmcs_handoff_cpu) {
         return;
     }
@@ -171,7 +195,9 @@ void mmcs_handoff_poll(void *opaque)
      * the mutation itself runs in vCPU context via run_on_cpu */
     uint32_t pc = mmcs_handoff_cpu->env.pc;
     if (mmcs_handoff_park_pc(pc)) {
-        if (++mmcs_handoff_hits >= 8) {
+        mmcs_handoff_seen++;
+        if (++mmcs_handoff_hits >= 8
+            || (fallback > 0 && mmcs_handoff_seen >= fallback)) {
             run_on_cpu(CPU(mmcs_handoff_cpu), mmcs_handoff_launch,
                        RUN_ON_CPU_NULL);
             return;             /* one-shot; timer not rearmed */
